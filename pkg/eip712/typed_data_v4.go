@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,6 +52,24 @@ type TypeSet map[string]Type
 const EIP712Domain = "EIP712Domain"
 
 func EncodeTypedDataV4(ctx context.Context, payload *TypedData) (encoded ethtypes.HexBytes0xPrefix, err error) {
+	encoded, _, err = EncodeTypedDataV4WithValues(ctx, payload)
+	return encoded, err
+}
+
+// EncodeTypedDataV4WithValues returns the EIP-712 digest, and the message
+// reduced to exactly the values that were encoded into that digest.
+//
+// The values are collected during the same walk of the schema that produces the
+// digest, so they cannot differ from what was hashed:
+//   - Only fields named in the schema are included, at every depth of nesting.
+//   - Each elementary value is written in one canonical JSON form for its type, derived
+//     from the parsed value rather than the submitted text:
+//     string -> string, bool -> bool, address/bytes/bytesN -> lower-case 0x-prefixed hex,
+//     intN/uintN -> base-10 string.
+//   - A struct field that is absent or null is written as nil (JSON null), which is what
+//     EIP-712 hashes for that case.
+func EncodeTypedDataV4WithValues(ctx context.Context, payload *TypedData) (
+	encoded ethtypes.HexBytes0xPrefix, signedMessage map[string]interface{}, err error) {
 	// Add empty EIP712Domain type specification if missing
 	if payload.Types == nil {
 		payload.Types = TypeSet{}
@@ -62,7 +81,7 @@ func EncodeTypedDataV4(ctx context.Context, payload *TypedData) (encoded ethtype
 		payload.Domain = make(map[string]interface{})
 	}
 	if payload.PrimaryType == "" {
-		return nil, i18n.NewError(ctx, signermsgs.MsgEIP712PrimaryTypeRequired)
+		return nil, nil, i18n.NewError(ctx, signermsgs.MsgEIP712PrimaryTypeRequired)
 	}
 
 	// Start with the EIP-712 prefix
@@ -70,25 +89,26 @@ func EncodeTypedDataV4(ctx context.Context, payload *TypedData) (encoded ethtype
 	buf.Write([]byte{0x19, 0x01})
 
 	// Encode EIP712Domain from message
-	domainHash, err := hashStruct(ctx, EIP712Domain, payload.Domain, payload.Types, "domain")
+	domainHash, _, err := hashStruct(ctx, EIP712Domain, payload.Domain, payload.Types, "domain")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	buf.Write(domainHash)
 
 	// If that wasn't the primary type, encode the primary type
 	if payload.PrimaryType != EIP712Domain {
 		// Encode the hash
-		structHash, err := hashStruct(ctx, payload.PrimaryType, payload.Message, payload.Types, "")
+		structHash, structValues, err := hashStruct(ctx, payload.PrimaryType, payload.Message, payload.Types, "")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		buf.Write(structHash)
+		signedMessage = structValues
 	}
 
 	encoded = buf.Bytes()
 	log.L(ctx).Tracef("Encoded EIP-712: %s", encoded)
-	return keccak256(encoded), nil
+	return keccak256(encoded), signedMessage, nil
 }
 
 // A map from type names to types is encoded per encodeType:
@@ -188,11 +208,11 @@ func encodeType(ctx context.Context, typeName string, allTypes TypeSet) (Type, s
 	return t, typeEncoded, nil
 }
 
-func encodeData(ctx context.Context, typeName string, v interface{}, allTypes TypeSet, breadcrumbs string) (encoded ethtypes.HexBytes0xPrefix, err error) {
+func encodeData(ctx context.Context, typeName string, v interface{}, allTypes TypeSet, breadcrumbs string) (encoded ethtypes.HexBytes0xPrefix, values map[string]interface{}, err error) {
 	// Get the local typeset for the struct and all its deps
 	t, typeEncoded, err := encodeType(ctx, typeName, allTypes)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Check the value we have is a map
 	var vMap map[string]interface{}
@@ -201,71 +221,93 @@ func encodeData(ctx context.Context, typeName string, v interface{}, allTypes Ty
 	case map[string]interface{}:
 		vMap = vt
 	default:
-		return nil, i18n.NewError(ctx, signermsgs.MsgEIP712ValueNotMap, breadcrumbs, v)
+		return nil, nil, i18n.NewError(ctx, signermsgs.MsgEIP712ValueNotMap, breadcrumbs, v)
 	}
 	if vMap == nil {
 		// V4 says the caller writes an empty bytes32, rather than a hash of anything
-		return nil, nil
+		return nil, nil, nil
 	}
 	typeHashed := keccak256([]byte(typeEncoded))
 	buf := bytes.NewBuffer(typeHashed)
 	log.L(ctx).Tracef("hashType(%s): %s", typeName, typeHashed)
-	// Encode the data of the struct, and write it after the hash of the type
+	// Encode the data of the struct, and write it after the hash of the type.
+	// Only the members named in the type are visited, so only those appear in the values.
+	values = make(map[string]interface{}, len(t))
 	for _, tm := range t {
-		b, err := encodeElement(ctx, tm.Type, vMap[tm.Name], allTypes, nextCrumb(breadcrumbs, tm.Name))
+		b, value, err := encodeElement(ctx, tm.Type, vMap[tm.Name], allTypes, nextCrumb(breadcrumbs, tm.Name))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		buf.Write(b)
+		values[tm.Name] = value
 	}
 	encoded = buf.Bytes()
 	log.L(ctx).Tracef("encodeData(%s, %T): %s", typeName, v, encoded)
-	return encoded, nil
+	return encoded, values, nil
 }
 
 // HashStruct allows hashing of an individual structure, without the EIP-712 domain
 func HashStruct(ctx context.Context, typeName string, v interface{}, allTypes TypeSet) (result ethtypes.HexBytes0xPrefix, err error) {
-	return hashStruct(ctx, typeName, v, allTypes, "")
+	result, _, err = hashStruct(ctx, typeName, v, allTypes, "")
+	return result, err
 }
 
-func hashStruct(ctx context.Context, typeName string, v interface{}, allTypes TypeSet, breadcrumbs string) (result ethtypes.HexBytes0xPrefix, err error) {
-	encoded, err := encodeData(ctx, typeName, v, allTypes, breadcrumbs)
+func hashStruct(ctx context.Context, typeName string, v interface{}, allTypes TypeSet, breadcrumbs string) (result ethtypes.HexBytes0xPrefix, values map[string]interface{}, err error) {
+	encoded, values, err := encodeData(ctx, typeName, v, allTypes, breadcrumbs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if encoded == nil {
 		// special rule for a nil value - we don't even include the type info, just return a nil bytes array
 		bytes32Enc, _ := abiElementaryType(ctx, "bytes32")
-		encoded, _ = abiEncode(ctx, bytes32Enc, "0x0000000000000000000000000000000000000000000000000000000000000000", breadcrumbs)
+		encoded, _, _ = abiEncode(ctx, bytes32Enc, "0x0000000000000000000000000000000000000000000000000000000000000000", breadcrumbs)
 		result = encoded
 	} else {
 		result = keccak256(encoded)
 	}
 	log.L(ctx).Tracef("hashStruct(%s): %s", typeName, result)
-	return result, nil
+	return result, values, nil
 }
 
-func encodeElement(ctx context.Context, typeName string, v interface{}, allTypes TypeSet, breadcrumbs string) (ethtypes.HexBytes0xPrefix, error) {
+// encodeElement returns the encoding of a single element, and the value that was encoded
+// in its canonical JSON form (see EncodeTypedDataV4WithValues).
+func encodeElement(ctx context.Context, typeName string, v interface{}, allTypes TypeSet, breadcrumbs string) (ethtypes.HexBytes0xPrefix, interface{}, error) {
 	if strings.HasSuffix(typeName, "]") {
 		// recurse into the array
 		return hashArray(ctx, typeName, allTypes, v, breadcrumbs)
 	} else if _, isStruct := allTypes[typeName]; isStruct {
 		// recurse into the struct
-		return hashStruct(ctx, typeName, v, allTypes, breadcrumbs)
+		b, values, err := hashStruct(ctx, typeName, v, allTypes, breadcrumbs)
+		if err != nil || values == nil {
+			// return an untyped nil, rather than a nil map inside an interface
+			return b, nil, err
+		}
+		return b, values, nil
 	}
 	// Need to process based on the Elementary type
 	tc, err := abiElementaryType(ctx, typeName)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	baseType := tc.ElementaryType().BaseType()
 	switch baseType {
 	case abi.BaseTypeAddress, abi.BaseTypeBool, abi.BaseTypeInt, abi.BaseTypeUInt:
-		return abiEncode(ctx, tc, v, breadcrumbs)
+		b, cv, err := abiEncode(ctx, tc, v, breadcrumbs)
+		if err != nil {
+			return nil, nil, err
+		}
+		return b, canonicalValue(baseType, cv.Value), nil
 	case abi.BaseTypeBytes:
 		// Handle fixed bytes1 to bytes32
-		if baseType == abi.BaseTypeBytes && tc.ElementaryFixed() {
-			return abiEncode(ctx, tc, v, breadcrumbs)
+		if tc.ElementaryFixed() {
+			b, _, err := abiEncode(ctx, tc, v, breadcrumbs)
+			if err != nil {
+				return nil, nil, err
+			}
+			// The ABI encoding of bytesN is the first N bytes of the input, right-padded to 32.
+			// Input longer than N is accepted, and the excess is not encoded, so the value is
+			// taken from the encoding rather than the parsed input.
+			return b, canonicalValue(baseType, []byte(b[:tc.ElementaryM()])), nil
 		}
 		// These dynamic bytes/string arrays are special handling, where we need to use the same
 		// rules as ABI to extract the byte string from the input... but we need to actually
@@ -274,18 +316,37 @@ func encodeElement(ctx context.Context, typeName string, v interface{}, allTypes
 		reader := tc.ElementaryType().DataReader()
 		di, err := reader(ctx, breadcrumbs, v)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return keccak256(di.([]byte)), nil
+		return keccak256(di.([]byte)), canonicalValue(baseType, di), nil
 	case abi.BaseTypeString:
 		reader := tc.ElementaryType().DataReader()
 		di, err := reader(ctx, breadcrumbs, v)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return keccak256([]byte(di.(string))), nil
+		return keccak256([]byte(di.(string))), di.(string), nil
 	default:
-		return nil, i18n.NewError(ctx, signermsgs.MsgEIP712UnsupportedABIType, tc)
+		return nil, nil, i18n.NewError(ctx, signermsgs.MsgEIP712UnsupportedABIType, tc)
+	}
+}
+
+// canonicalValue converts a parsed elementary value into the single JSON form used for it
+// in the values returned by EncodeTypedDataV4WithValues. The parsed values are those the
+// abi package produces: *big.Int for int/uint/address/bool, and []byte for bytes/bytesN.
+func canonicalValue(baseType abi.BaseTypeName, parsed interface{}) interface{} {
+	switch baseType {
+	case abi.BaseTypeBool:
+		return parsed.(*big.Int).Sign() != 0
+	case abi.BaseTypeAddress:
+		// Address0xHex.String() is lower-case hex, zero-padded to 20 bytes
+		var addr ethtypes.Address0xHex
+		parsed.(*big.Int).FillBytes(addr[:])
+		return addr.String()
+	case abi.BaseTypeBytes:
+		return ethtypes.HexBytes0xPrefix(parsed.([]byte)).String()
+	default: // abi.BaseTypeInt, abi.BaseTypeUInt
+		return parsed.(*big.Int).Text(10)
 	}
 }
 
@@ -301,26 +362,26 @@ func abiElementaryType(ctx context.Context, typeName string) (abi.TypeComponent,
 	return tc, nil
 }
 
-func abiEncode(ctx context.Context, tc abi.TypeComponent, v interface{}, breadcrumbs string) (b ethtypes.HexBytes0xPrefix, err error) {
+func abiEncode(ctx context.Context, tc abi.TypeComponent, v interface{}, breadcrumbs string) (b ethtypes.HexBytes0xPrefix, cv *abi.ComponentValue, err error) {
 	// Re-use the ABI function to parse the input value for Elementary types.
 	// (we weren't able to do this for structs/tuples and arrays, due to EIP-712 specifics)
-	cv, err := tc.ParseExternalDesc(ctx, v, breadcrumbs)
+	cv, err = tc.ParseExternalDesc(ctx, v, breadcrumbs)
 	if err == nil {
 		b, err = cv.EncodeABIDataCtx(ctx)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	log.L(ctx).Tracef("encodeElement(%s, %T): %s", tc.String(), v, b)
-	return b, nil
+	return b, cv, nil
 }
 
 // hashArray is only called when the last character of the type is `]`
-func hashArray(ctx context.Context, typeName string, allTypes TypeSet, v interface{}, breadcrumbs string) (ethtypes.HexBytes0xPrefix, error) {
+func hashArray(ctx context.Context, typeName string, allTypes TypeSet, v interface{}, breadcrumbs string) (ethtypes.HexBytes0xPrefix, interface{}, error) {
 	// Extract the dimension of the array
 	openPos := strings.LastIndex(typeName, "[")
 	if openPos <= 0 || typeName[len(typeName)-1] != ']' {
-		return nil, i18n.NewError(ctx, signermsgs.MsgEIP712InvalidArraySuffix, typeName)
+		return nil, nil, i18n.NewError(ctx, signermsgs.MsgEIP712InvalidArraySuffix, typeName)
 	}
 	dimStr := typeName[openPos+1 : len(typeName)-1]
 	trimmedTypeName := typeName[0:openPos]
@@ -329,26 +390,28 @@ func hashArray(ctx context.Context, typeName string, allTypes TypeSet, v interfa
 	// Note Go JSON unmarshal always gives []interface{}, regardless of type of entry.
 	va, ok := v.([]interface{})
 	if !ok {
-		return nil, i18n.NewError(ctx, signermsgs.MsgEIP712ValueNotArray, typeName, v)
+		return nil, nil, i18n.NewError(ctx, signermsgs.MsgEIP712ValueNotArray, typeName, v)
 	}
 	// If we have a fixed dimension, then check we have the right number of elements
 	if dimStr != "" {
 		dim, err := strconv.Atoi(dimStr)
 		if err != nil {
-			return nil, i18n.NewError(ctx, signermsgs.MsgEIP712InvalidArraySuffix, typeName)
+			return nil, nil, i18n.NewError(ctx, signermsgs.MsgEIP712InvalidArraySuffix, typeName)
 		}
 		if len(va) != dim {
-			return nil, i18n.NewError(ctx, signermsgs.MsgEIP712InvalidArrayLen, typeName, dim, len(va))
+			return nil, nil, i18n.NewError(ctx, signermsgs.MsgEIP712InvalidArrayLen, typeName, dim, len(va))
 		}
 	}
 	// Append all the data
 	buf := new(bytes.Buffer)
+	values := make([]interface{}, len(va))
 	for i, ve := range va {
-		b, err := encodeElement(ctx, trimmedTypeName, ve, allTypes, idxCrumb(breadcrumbs, i))
+		b, value, err := encodeElement(ctx, trimmedTypeName, ve, allTypes, idxCrumb(breadcrumbs, i))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		buf.Write(b)
+		values[i] = value
 	}
-	return keccak256(buf.Bytes()), nil
+	return keccak256(buf.Bytes()), values, nil
 }

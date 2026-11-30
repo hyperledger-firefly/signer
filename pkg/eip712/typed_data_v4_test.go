@@ -633,3 +633,385 @@ func TestArrayValueInvalid(t *testing.T) {
 func TestTypedDataDocumented(t *testing.T) {
 	ffapi.CheckObjectDocumented(&TypedData{})
 }
+
+func signedValuesJSON(t *testing.T, values map[string]interface{}) string {
+	b, err := json.Marshal(values)
+	assert.NoError(t, err)
+	return string(b)
+}
+
+func TestMessageWithValues_ExampleFromEIP712Spec(t *testing.T) {
+	logrus.SetLevel(logrus.TraceLevel)
+
+	var p TypedData
+	err := json.Unmarshal([]byte(`{
+		"types": {
+			"EIP712Domain": [
+				{
+					"name": "name",
+					"type": "string"
+				},
+				{
+					"name": "version",
+					"type": "string"
+				},
+				{
+					"name": "chainId",
+					"type": "uint256"
+				},
+				{
+					"name": "verifyingContract",
+					"type": "address"
+				}
+			],
+			"Person": [{"name": "name","type": "string"},{"name": "wallet","type": "address"}],
+			"Mail": [{"name": "from","type": "Person"},{"name": "to","type": "Person"},{"name": "contents","type": "string"}]
+		},
+		"primaryType": "Mail",
+		"domain": {
+			"name": "Ether Mail",
+			"version": "V4",
+			"chainId": 1,
+			"verifyingContract": "0xCcCCccccCCCCcCCCCCCcCcCccCcCCCcCcccccccC"
+		},
+		"message": {
+			"from": {
+				"name": "Cow",
+				"wallet": "0xCD2a3d9F938E13CD947Ec05AbC7FE734Df8DD826"
+			},
+			"to": {
+				"name": "Bob",
+				"wallet": "0xbBbBBBBbbBBBbbbBbbBbbbbBBbBbbbbBbBbbBBbB"
+			},
+			"contents": "Hello, Bob!"
+		}
+	}`), &p)
+	assert.NoError(t, err)
+
+	ctx := context.Background()
+	ed, values, err := EncodeTypedDataV4WithValues(ctx, &p)
+	assert.NoError(t, err)
+	assert.Equal(t, "0xde26f53b35dd5ffdc13f8297e5cc7bbcb1a04bf33803bd2bf4a45eb251360cb8", ed.String())
+	assert.JSONEq(t, `{
+		"from": {"name": "Cow", "wallet": "0xcd2a3d9f938e13cd947ec05abc7fe734df8dd826"},
+		"to": {"name": "Bob", "wallet": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+		"contents": "Hello, Bob!"
+	}`, signedValuesJSON(t, values))
+}
+
+func TestMessageWithValues_UnsignedFieldsDropped(t *testing.T) {
+	logrus.SetLevel(logrus.TraceLevel)
+
+	const types = `{
+		"Item": [{"name": "sku","type": "string"},{"name": "qty","type": "uint32"}],
+		"Order": [{"name": "buyer","type": "Person"},{"name": "items","type": "Item[]"}],
+		"Person": [{"name": "name","type": "string"},{"name": "wallet","type": "address"}]
+	}`
+
+	var signed TypedData
+	err := json.Unmarshal([]byte(`{
+		"types": `+types+`,
+		"primaryType": "Order",
+		"message": {
+			"buyer": {"name": "Cow", "wallet": "0xcd2a3d9f938e13cd947ec05abc7fe734df8dd826"},
+			"items": [{"sku": "A1", "qty": "1"}, {"sku": "B2", "qty": "2"}]
+		}
+	}`), &signed)
+	assert.NoError(t, err)
+
+	// Same message, with fields added at the top level, in a nested struct, and in an array element
+	var tampered TypedData
+	err = json.Unmarshal([]byte(`{
+		"types": `+types+`,
+		"primaryType": "Order",
+		"message": {
+			"approved": true,
+			"buyer": {"name": "Cow", "wallet": "0xcd2a3d9f938e13cd947ec05abc7fe734df8dd826", "role": "admin"},
+			"items": [{"sku": "A1", "qty": "1", "price": "0"}, {"sku": "B2", "qty": "2"}]
+		}
+	}`), &tampered)
+	assert.NoError(t, err)
+
+	ctx := context.Background()
+	signedHash, signedValues, err := EncodeTypedDataV4WithValues(ctx, &signed)
+	assert.NoError(t, err)
+	tamperedHash, tamperedValues, err := EncodeTypedDataV4WithValues(ctx, &tampered)
+	assert.NoError(t, err)
+
+	// The added fields do not change the digest...
+	assert.Equal(t, signedHash.String(), tamperedHash.String())
+	// ...and do not appear in the signed values
+	assert.Equal(t, signedValues, tamperedValues)
+	assert.JSONEq(t, `{
+		"buyer": {"name": "Cow", "wallet": "0xcd2a3d9f938e13cd947ec05abc7fe734df8dd826"},
+		"items": [{"sku": "A1", "qty": "1"}, {"sku": "B2", "qty": "2"}]
+	}`, signedValuesJSON(t, tamperedValues))
+
+	// The submitted message is not modified
+	assert.Equal(t, true, tampered.Message["approved"])
+}
+
+func TestMessageWithValues_IntegerFormsCanonical(t *testing.T) {
+	logrus.SetLevel(logrus.TraceLevel)
+
+	ctx := context.Background()
+	var firstHash string
+	for _, v := range []string{`18`, `"18"`, `"0x12"`} {
+		var p TypedData
+		err := json.Unmarshal([]byte(`{
+			"types": {"Token": [{"name": "decimals","type": "uint8"}]},
+			"primaryType": "Token",
+			"message": {"decimals": `+v+`}
+		}`), &p)
+		assert.NoError(t, err)
+
+		ed, values, err := EncodeTypedDataV4WithValues(ctx, &p)
+		assert.NoError(t, err)
+		if firstHash == "" {
+			firstHash = ed.String()
+		}
+		assert.Equal(t, firstHash, ed.String(), v)
+		assert.Equal(t, map[string]interface{}{"decimals": "18"}, values, v)
+	}
+}
+
+func TestMessageWithValues_AllElementaryTypes(t *testing.T) {
+	logrus.SetLevel(logrus.TraceLevel)
+
+	var p TypedData
+	err := json.Unmarshal([]byte(`{
+		"types": {
+			"AllTheTypes": [
+				{"name": "i32", "type": "int32"},
+				{"name": "i256", "type": "int256"},
+				{"name": "ui32", "type": "uint32"},
+				{"name": "ui256", "type": "uint256"},
+				{"name": "t", "type": "bool"},
+				{"name": "b16", "type": "bytes16"},
+				{"name": "b32", "type": "bytes32"},
+				{"name": "b", "type": "bytes"},
+				{"name": "s", "type": "string"}
+			]
+		},
+		"primaryType": "AllTheTypes",
+		"message": {
+			"i32": -12345,
+			"i256": "-12345",
+			"ui32": "0x3039",
+			"ui256": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+			"t": true,
+			"b16": "0x000102030405060708090a0b0c0f0e0f",
+			"b32": "0x000102030405060708090A0B0C0F0E0F000102030405060708090A0B0C0F0E0F",
+			"b": "0xFEEDBEEF",
+			"s": "Hello World!"
+		}
+	}`), &p)
+	assert.NoError(t, err)
+
+	ctx := context.Background()
+	ed, values, err := EncodeTypedDataV4WithValues(ctx, &p)
+	assert.NoError(t, err)
+	assert.Equal(t, "0x651579f58b3a8c79ba668e0f5d83e1c9f6e2715586dc11c62696ec376b595a00", ed.String())
+	assert.JSONEq(t, `{
+		"i32": "-12345",
+		"i256": "-12345",
+		"ui32": "12345",
+		"ui256": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+		"t": true,
+		"b16": "0x000102030405060708090a0b0c0f0e0f",
+		"b32": "0x000102030405060708090a0b0c0f0e0f000102030405060708090a0b0c0f0e0f",
+		"b": "0xfeedbeef",
+		"s": "Hello World!"
+	}`, signedValuesJSON(t, values))
+
+	// The signed values are a faithful form of what was hashed: submitting them as the
+	// message gives the same digest, and the same values back
+	err = json.Unmarshal([]byte(signedValuesJSON(t, values)), &p.Message)
+	assert.NoError(t, err)
+	roundTripEd, roundTripValues, err := EncodeTypedDataV4WithValues(ctx, &p)
+	assert.NoError(t, err)
+	assert.Equal(t, ed.String(), roundTripEd.String())
+	assert.Equal(t, values, roundTripValues)
+}
+
+func TestMessageWithValues_BoolAndAddressForms(t *testing.T) {
+	logrus.SetLevel(logrus.TraceLevel)
+
+	var p TypedData
+	err := json.Unmarshal([]byte(`{
+		"types": {
+			"Flags": [
+				{"name": "f1","type": "bool"},
+				{"name": "f2","type": "bool"},
+				{"name": "owner","type": "address"}
+			]
+		},
+		"primaryType": "Flags",
+		"message": {"f1": false, "f2": "true", "owner": "0x00000000000000000000000000000000000000AB"}
+	}`), &p)
+	assert.NoError(t, err)
+
+	ctx := context.Background()
+	_, values, err := EncodeTypedDataV4WithValues(ctx, &p)
+	assert.NoError(t, err)
+	assert.JSONEq(t, `{
+		"f1": false,
+		"f2": true,
+		"owner": "0x00000000000000000000000000000000000000ab"
+	}`, signedValuesJSON(t, values))
+}
+
+func TestMessageWithValues_NilReference(t *testing.T) {
+	logrus.SetLevel(logrus.TraceLevel)
+
+	var p TypedData
+	err := json.Unmarshal([]byte(`{
+		"types": {
+			"Person": [{"name": "name","type": "string"},{"name": "wallet","type": "address"}],
+			"Mail": [{"name": "from","type": "Person"},{"name": "to","type": "Person"},{"name": "contents","type": "string"}]
+		},
+		"primaryType": "Mail",
+		"message": {
+			"from": null,
+			"contents": "Hello, Bob!"
+		}
+	}`), &p)
+	assert.NoError(t, err)
+
+	ctx := context.Background()
+	ed, values, err := EncodeTypedDataV4WithValues(ctx, &p)
+	assert.NoError(t, err)
+	assert.Equal(t, "0x326faa52849c078e0e04abe863b29fc28d9d2885d2c4b515fcfb7ba1fac30534", ed.String())
+	assert.JSONEq(t, `{"from": null, "to": null, "contents": "Hello, Bob!"}`, signedValuesJSON(t, values))
+	assert.Nil(t, values["from"])
+	assert.Nil(t, values["to"])
+}
+
+func TestMessageWithValues_NestedArrays(t *testing.T) {
+	logrus.SetLevel(logrus.TraceLevel)
+
+	var p TypedData
+	err := json.Unmarshal([]byte(`{
+		"types": {
+			"Person": [{"name": "name","type": "string"},{"name": "wallet","type": "address"}],
+			"Mail": [{"name": "from","type": "Person"},{"name": "to","type": "Person"},{"name": "contents","type": "string[][]"}]
+		},
+		"primaryType": "Mail",
+		"message": {
+			"from": null,
+			"to": null,
+			"contents": [
+				["Hello,", "Bob!"],
+				["How,", "do"]
+			]
+		}
+	}`), &p)
+	assert.NoError(t, err)
+
+	ctx := context.Background()
+	ed, values, err := EncodeTypedDataV4WithValues(ctx, &p)
+	assert.NoError(t, err)
+	assert.Equal(t, "0x88454de00616bf6b3697b55281de2e8fb542b3997c397ad70e0c8f8f72d164f0", ed.String())
+	assert.JSONEq(t, `{
+		"from": null,
+		"to": null,
+		"contents": [["Hello,", "Bob!"], ["How,", "do"]]
+	}`, signedValuesJSON(t, values))
+}
+
+func TestMessageWithValues_DomainPrimaryTypeSignsNoMessage(t *testing.T) {
+	logrus.SetLevel(logrus.TraceLevel)
+
+	var p TypedData
+	err := json.Unmarshal([]byte(`{
+		"types": {},
+		"primaryType": "EIP712Domain",
+		"message": {"contents": "not covered by the signature"}
+	}`), &p)
+	assert.NoError(t, err)
+
+	ctx := context.Background()
+	ed, values, err := EncodeTypedDataV4WithValues(ctx, &p)
+	assert.NoError(t, err)
+	assert.Equal(t, "0x8d4a3f4082945b7879e2b55f181c31a77c8c0a464b70669458abbaaf99de4c38", ed.String())
+	assert.Nil(t, values)
+}
+
+func TestMessageWithValues_NilMessage(t *testing.T) {
+	logrus.SetLevel(logrus.TraceLevel)
+
+	var p TypedData
+	err := json.Unmarshal([]byte(`{
+		"types": {"Mail": [{"name": "contents","type": "string"}]},
+		"primaryType": "Mail"
+	}`), &p)
+	assert.NoError(t, err)
+
+	ctx := context.Background()
+	ed, values, err := EncodeTypedDataV4WithValues(ctx, &p)
+	assert.NoError(t, err)
+	assert.NotEmpty(t, ed)
+	assert.Nil(t, values)
+}
+
+func TestMessageWithValues_ErrorReturnsNoValues(t *testing.T) {
+	logrus.SetLevel(logrus.TraceLevel)
+
+	var p TypedData
+	err := json.Unmarshal([]byte(`{
+		"types": {"MyType": [{"name": "ok","type": "string"},{"name": "bad","type": "uint8"}]},
+		"primaryType": "MyType",
+		"message": {"ok": "fine", "bad": "not a number"}
+	}`), &p)
+	assert.NoError(t, err)
+
+	ctx := context.Background()
+	ed, values, err := EncodeTypedDataV4WithValues(ctx, &p)
+	assert.Regexp(t, "FF22030", err)
+	assert.Nil(t, ed)
+	assert.Nil(t, values)
+}
+
+func TestMessageWithValues_FixedBytesValueInvalid(t *testing.T) {
+	logrus.SetLevel(logrus.TraceLevel)
+
+	var p TypedData
+	err := json.Unmarshal([]byte(`{
+		"types": {
+			"MyType": [{"name":"bite","type":"bytes4"}]
+		},
+		"primaryType": "MyType",
+		"message": {"bite": -99}
+	}`), &p)
+	assert.NoError(t, err)
+
+	ctx := context.Background()
+	_, err = EncodeTypedDataV4(ctx, &p)
+	assert.Regexp(t, "FF22034", err)
+}
+
+func TestMessageWithValues_FixedBytesExcessNotSigned(t *testing.T) {
+	logrus.SetLevel(logrus.TraceLevel)
+
+	ctx := context.Background()
+	var firstHash string
+	for _, v := range []string{`"0x01020304"`, `"0x01020304ff"`, `"0x01020304ffffffff"`} {
+		var p TypedData
+		err := json.Unmarshal([]byte(`{
+			"types": {"MyType": [{"name": "b4","type": "bytes4"}]},
+			"primaryType": "MyType",
+			"message": {"b4": `+v+`}
+		}`), &p)
+		assert.NoError(t, err)
+
+		ed, values, err := EncodeTypedDataV4WithValues(ctx, &p)
+		assert.NoError(t, err)
+		if firstHash == "" {
+			firstHash = ed.String()
+		}
+		// Bytes beyond N are not encoded, so they do not change the digest, and are not returned
+		assert.Equal(t, firstHash, ed.String(), v)
+		assert.Equal(t, map[string]interface{}{"b4": "0x01020304"}, values, v)
+	}
+
+}
