@@ -147,42 +147,43 @@ func abiParamName(name string, index int) string {
 	return name
 }
 
-func ConvertABIToFFI(ctx context.Context, ns, name, version, description string, abi *abi.ABI) (*fftypes.FFI, error) {
+// ConvertABIToFFI converts every named function, event and error in the ABI into
+// the FFI, in ABI order. Overloaded entries that share a name are all kept, so
+// callers must give each one a unique pathname before using the FFI.
+func ConvertABIToFFI(ctx context.Context, ns, name, version, description string, abiDef *abi.ABI) (*fftypes.FFI, error) {
 	ffi := &fftypes.FFI{
 		Namespace:   ns,
 		Name:        name,
 		Version:     version,
 		Description: description,
-		Methods:     make([]*fftypes.FFIMethod, len(abi.Functions())),
-		Events:      make([]*fftypes.FFIEvent, len(abi.Events())),
-		Errors:      make([]*fftypes.FFIError, len(abi.Errors())),
+		Methods:     []*fftypes.FFIMethod{},
+		Events:      []*fftypes.FFIEvent{},
+		Errors:      []*fftypes.FFIError{},
 	}
-	i := 0
-	for _, f := range abi.Functions() {
-		method, err := convertABIFunctionToFFIMethod(ctx, f)
-		if err != nil {
-			return nil, err
+	for _, entry := range *abiDef {
+		if entry.Name == "" {
+			continue
 		}
-		ffi.Methods[i] = method
-		i++
-	}
-	i = 0
-	for _, f := range abi.Events() {
-		event, err := convertABIEventToFFIEvent(ctx, f)
-		if err != nil {
-			return nil, err
+		switch {
+		case entry.IsFunction():
+			method, err := convertABIFunctionToFFIMethod(ctx, entry)
+			if err != nil {
+				return nil, err
+			}
+			ffi.Methods = append(ffi.Methods, method)
+		case entry.Type == abi.Event:
+			event, err := convertABIEventToFFIEvent(ctx, entry)
+			if err != nil {
+				return nil, err
+			}
+			ffi.Events = append(ffi.Events, event)
+		case entry.Type == abi.Error:
+			e, err := convertABIErrorToFFIError(ctx, entry)
+			if err != nil {
+				return nil, err
+			}
+			ffi.Errors = append(ffi.Errors, e)
 		}
-		ffi.Events[i] = event
-		i++
-	}
-	i = 0
-	for _, f := range abi.Errors() {
-		e, err := convertABIErrorToFFIError(ctx, f)
-		if err != nil {
-			return nil, err
-		}
-		ffi.Errors[i] = e
-		i++
 	}
 	return ffi, nil
 }
