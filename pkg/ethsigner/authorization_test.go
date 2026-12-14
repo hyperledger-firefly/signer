@@ -117,45 +117,47 @@ func TestAuthorizationRecover(t *testing.T) {
 	assert.Equal(t, testAuthS, ethtypes.HexBytes0xPrefix(sig.S.Bytes()).String())
 }
 
-func TestAuthorizationRecoverYParity27And28(t *testing.T) {
+func TestAuthorizationRecoverYParity0And1(t *testing.T) {
 	ctx := context.Background()
 
-	a28 := newTestSignedAuthorization()
-	a28.YParity = ethtypes.NewHexInteger64(28)
-	addr28, err := a28.Recover(ctx)
+	a1 := newTestSignedAuthorization()
+	addr1, err := a1.Recover(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, testAuthAuthorityAddr, addr28.String())
-	// Recover does not change the caller's value
-	assert.Equal(t, int64(28), a28.YParity.Int64())
+	assert.Equal(t, testAuthAuthorityAddr, addr1.String())
 
-	a27 := newTestSignedAuthorization()
-	a27.YParity = ethtypes.NewHexInteger64(27)
-	addr27, err := a27.Recover(ctx)
-	require.NoError(t, err)
-	assert.NotEqual(t, addr28.String(), addr27.String())
-
+	// The other parity recovers a different address
 	a0 := newTestSignedAuthorization()
 	a0.YParity = ethtypes.NewHexInteger64(0)
 	addr0, err := a0.Recover(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, addr27.String(), addr0.String())
+	assert.NotEqual(t, addr1.String(), addr0.String())
+}
+
+func TestAuthorizationYParity27And28Rejected(t *testing.T) {
+	ctx := context.Background()
+
+	// 27 and 28 are legacy V values (digest:rs+27 in a key manager), not a yParity
+	for _, yParity := range []int64{27, 28} {
+		a := newTestSignedAuthorization()
+		a.YParity = ethtypes.NewHexInteger64(yParity)
+		_, err := a.Recover(ctx)
+		assert.Regexp(t, "FF22095.*expected 0 or 1", err)
+		_, err = a.buildRLP(ctx, true)
+		assert.Regexp(t, "FF22095", err)
+	}
 }
 
 func TestAuthorizationBuildRLPVector(t *testing.T) {
 	ctx := context.Background()
 
-	// 27/28 are encoded as 0/1, so 28 gives the same bytes as 1
-	for _, yParity := range []int64{1, 28} {
-		a := newTestSignedAuthorization()
-		a.YParity = ethtypes.NewHexInteger64(yParity)
-		rlpList, err := a.buildRLP(ctx, true)
-		require.NoError(t, err)
-		assert.Equal(t, testAuthSignedRLP, ethtypes.HexBytes0xPrefix(rlpList.Encode()).String())
-	}
+	rlpList, err := newTestSignedAuthorization().buildRLP(ctx, true)
+	require.NoError(t, err)
+	assert.Equal(t, testAuthSignedRLP, ethtypes.HexBytes0xPrefix(rlpList.Encode()).String())
 
-	a27 := newTestSignedAuthorization()
-	a27.YParity = ethtypes.NewHexInteger64(27)
-	rlpList, err := a27.buildRLP(ctx, true)
+	// yParity 0 is written as given, the empty RLP integer
+	a0 := newTestSignedAuthorization()
+	a0.YParity = ethtypes.NewHexInteger64(0)
+	rlpList, err = a0.buildRLP(ctx, true)
 	require.NoError(t, err)
 	require.Len(t, rlpList, 6)
 	assert.Equal(t, rlp.Data{}, rlpList[3])
@@ -411,6 +413,26 @@ func TestAuthorizationFromRLPRoundTrip(t *testing.T) {
 	rlpList2, err := a.buildRLP(ctx, true)
 	require.NoError(t, err)
 	assert.Equal(t, rlpList.Encode(), rlpList2.Encode())
+}
+
+func TestAuthorizationFromRLPYParity27And28(t *testing.T) {
+	ctx := context.Background()
+
+	// Decoding keeps the value it finds. Recover and buildRLP then reject it.
+	for _, yParity := range []int64{27, 28} {
+		rlpList, err := newTestSignedAuthorization().buildRLP(ctx, true)
+		require.NoError(t, err)
+		rlpList[3] = rlp.WrapInt(big.NewInt(yParity))
+		decoded, _, err := rlp.Decode(rlpList.Encode())
+		require.NoError(t, err)
+		a, err := authorizationFromRLP(ctx, decoded)
+		require.NoError(t, err)
+		assert.Equal(t, yParity, a.YParity.Int64())
+		_, err = a.Recover(ctx)
+		assert.Regexp(t, "FF22095", err)
+		_, err = a.buildRLP(ctx, true)
+		assert.Regexp(t, "FF22095", err)
+	}
 }
 
 func TestAuthorizationFromRLPErrors(t *testing.T) {

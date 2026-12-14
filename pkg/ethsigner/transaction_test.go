@@ -506,25 +506,13 @@ func TestFinalizeEIP7702BadSignatureV(t *testing.T) {
 	assert.Regexp(t, "cannot recover Y-parity value from V = 99", err)
 }
 
-func TestFinalizeEIP7702YParity27And28(t *testing.T) {
-	// yParity 28 is the same signature as yParity 1
-	txn := newTest7702Transaction()
-	txn.AuthorizationList[0].YParity = ethtypes.NewHexInteger64(28)
-	raw, err := txn.SignEIP7702(newTest7702Sponsor(t), 1337)
-	require.NoError(t, err)
-	assert.Equal(t, test7702RawTx, ethtypes.HexBytes0xPrefix(raw).String())
-
-	// yParity 27 is the same signature as yParity 0
-	txn0 := newTest7702Transaction()
-	txn0.AuthorizationList[0].YParity = ethtypes.NewHexInteger64(0)
-	raw0, err := txn0.SignEIP7702(newTest7702Sponsor(t), 1337)
-	require.NoError(t, err)
-	txn27 := newTest7702Transaction()
-	txn27.AuthorizationList[0].YParity = ethtypes.NewHexInteger64(27)
-	raw27, err := txn27.SignEIP7702(newTest7702Sponsor(t), 1337)
-	require.NoError(t, err)
-	assert.Equal(t, raw0, raw27)
-	assert.NotEqual(t, raw, raw0)
+func TestSignEIP7702YParity27And28Rejected(t *testing.T) {
+	for _, yParity := range []int64{27, 28} {
+		txn := newTest7702Transaction()
+		txn.AuthorizationList[0].YParity = ethtypes.NewHexInteger64(yParity)
+		_, err := txn.SignEIP7702(newTest7702Sponsor(t), 1337)
+		assert.Regexp(t, "FF22096.*FF22095", err)
+	}
 }
 
 // decodeTest7702RLP returns the 13 RLP items of the signed type-4 vector, for tests to change

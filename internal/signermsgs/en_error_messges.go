@@ -110,7 +110,7 @@ var (
 	MsgHexUintNegative               = ffe("FF22092", "Cannot convert negative integer %d to unsigned")
 	MsgBatchNoResponse               = ffe("FF22093", "No response received in batch for method %s at index %d")
 	MsgInvalidAuthorization          = ffe("FF22094", "Invalid EIP-7702 authorization: %s")
-	MsgInvalidAuthorizationYParity   = ffe("FF22095", "Invalid EIP-7702 authorization yParity %s, expected 0, 1, 27 or 28")
+	MsgInvalidAuthorizationYParity   = ffe("FF22095", "Invalid EIP-7702 authorization yParity %s, expected 0 or 1")
 	MsgInvalidEIP7702Transaction     = ffe("FF22096", "Transaction payload invalid (EIP-7702): %v")
 	MsgAuthorizationItemCount        = ffe("FF22097", "Invalid EIP-7702 authorization: expected 6 RLP items, found %d")
 	MsgEmptyEIP7702AuthorizationList = ffe("FF22098", "AuthorizationList must not be empty for eip7702 transactions")

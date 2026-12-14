@@ -56,7 +56,6 @@ func (a *Authorization) SignaturePayload(ctx context.Context) (ethtypes.HexBytes
 }
 
 // Recover returns the authority that signed this authorization.
-// A yParity of 27 or 28 is accepted and treated as 0 or 1.
 func (a *Authorization) Recover(ctx context.Context) (*ethtypes.Address0xHex, error) {
 	hash, err := a.SignaturePayload(ctx)
 	if err != nil {
@@ -80,15 +79,8 @@ func (a *Authorization) signature(ctx context.Context) (yParity int64, r, s []by
 	if a.YParity == nil {
 		return 0, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidAuthorization, "yParity missing")
 	}
-	if !a.YParity.BigInt().IsInt64() {
-		return 0, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidAuthorizationYParity, a.YParity)
-	}
-	switch a.YParity.Int64() {
-	case 0, 27:
-		yParity = 0
-	case 1, 28:
-		yParity = 1
-	default:
+	// The legacy V values 27 and 28 are not a yParity
+	if !a.YParity.BigInt().IsInt64() || (a.YParity.Int64() != 0 && a.YParity.Int64() != 1) {
 		return 0, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidAuthorizationYParity, a.YParity)
 	}
 	// A zero r or s is the same as missing
@@ -98,7 +90,7 @@ func (a *Authorization) signature(ctx context.Context) (yParity int64, r, s []by
 	if a.S == nil || a.S.BigInt().Sign() <= 0 || a.S.BigInt().BitLen() > 256 {
 		return 0, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidAuthorization, "s missing or longer than 32 bytes")
 	}
-	return yParity, a.R.BigInt().Bytes(), a.S.BigInt().Bytes(), nil
+	return a.YParity.Int64(), a.R.BigInt().Bytes(), a.S.BigInt().Bytes(), nil
 }
 
 // buildRLP returns [chain_id, address, nonce], with [y_parity, r, s] added when

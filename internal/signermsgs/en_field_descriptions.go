@@ -46,7 +46,7 @@ var (
 	EthAuthorizationChainID = ffm("EthAuthorization.chainId", "The chain the authorization is valid on, or zero if it is valid on any chain")
 	EthAuthorizationAddress = ffm("EthAuthorization.address", "The address of the contract the signing account delegates its code to. The zero address removes the delegation")
 	EthAuthorizationNonce   = ffm("EthAuthorization.nonce", "The nonce of the signing account at the time the authorization is applied")
-	EthAuthorizationYParity = ffm("EthAuthorization.yParity", "The Y-parity of the ECDSA signature of the authorization as a hex encoded integer (0 or 1, with 27 or 28 also accepted)")
+	EthAuthorizationYParity = ffm("EthAuthorization.yParity", "The Y-parity of the ECDSA signature of the authorization as a hex encoded integer (0 or 1)")
 	EthAuthorizationR       = ffm("EthAuthorization.r", "The R value of the ECDSA signature of the authorization as a hex encoded integer")
 	EthAuthorizationS       = ffm("EthAuthorization.s", "The S value of the ECDSA signature of the authorization as a hex encoded integer")
 
