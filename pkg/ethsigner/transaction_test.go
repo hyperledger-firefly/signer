@@ -428,9 +428,9 @@ func TestBuild7702Errors(t *testing.T) {
 		mutate func(txn *Transaction)
 		errMsg string
 	}{
-		{"nil authorization list", func(txn *Transaction) { txn.AuthorizationList = nil }, "FF22096.*authorizationList"},
-		{"empty authorization list", func(txn *Transaction) { txn.AuthorizationList = []*Authorization{} }, "FF22096.*authorizationList"},
-		{"nil to", func(txn *Transaction) { txn.To = nil }, "FF22096.*to"},
+		{"nil authorization list", func(txn *Transaction) { txn.AuthorizationList = nil }, "FF22098"},
+		{"empty authorization list", func(txn *Transaction) { txn.AuthorizationList = []*Authorization{} }, "FF22098"},
+		{"nil to", func(txn *Transaction) { txn.To = nil }, "FF22099"},
 		{"nil authorization", func(txn *Transaction) { txn.AuthorizationList[0] = nil }, "FF22096.*FF22094"},
 		{"authorization with nil r", func(txn *Transaction) { txn.AuthorizationList[0].R = nil }, "FF22096.*FF22094"},
 		{"second authorization with bad yParity", func(txn *Transaction) {
