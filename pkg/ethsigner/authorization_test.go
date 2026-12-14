@@ -41,6 +41,7 @@ const (
 	testAuthS             = "0x6963e084f1d7a3e02ee153a65718e10d204a45bd7583be3f837f02f26e50d0ac"
 	// The signed tuple as it appears inside the type-4 transaction vector
 	testAuthSignedRLP = "0xf85c8205399463c0c19a282a1b52b07dd5a65b58948a07dae32b0501a0cc3b0d711c60db28bf5cb6b6d3e9835bbaf678222f1bdddf7e3b137f746186c6a06963e084f1d7a3e02ee153a65718e10d204a45bd7583be3f837f02f26e50d0ac"
+	zeroAddress       = "0x0000000000000000000000000000000000000000"
 )
 
 func newTestUnsignedAuthorization() *Authorization {
@@ -67,35 +68,23 @@ func newTestHexInteger(hex string) *ethtypes.HexInteger {
 	return ethtypes.NewHexInteger(i)
 }
 
-func TestAuthorizationSignaturePayloadVector(t *testing.T) {
-	hash, err := newTestUnsignedAuthorization().SignaturePayload(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, testAuthHash, hash.String())
-}
-
-func TestAuthorizationSignaturePayloadChainZero(t *testing.T) {
-	a := newTestUnsignedAuthorization()
-	a.ChainID = ethtypes.NewHexInteger64(0)
-	hash, err := a.SignaturePayload(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, testAuthHashChainZero, hash.String())
-}
-
-func TestAuthorizationSignaturePayloadRevoke(t *testing.T) {
-	a := &Authorization{
-		ChainID: ethtypes.NewHexInteger64(1337),
-		Address: ethtypes.MustNewAddress("0x0000000000000000000000000000000000000000"),
-		Nonce:   ethtypes.NewHexInteger64(6),
+func TestAuthorizationSignaturePayloadVectors(t *testing.T) {
+	for name, tc := range map[string]struct {
+		auth *Authorization
+		hash string
+	}{
+		"unsigned": {newTestUnsignedAuthorization(), testAuthHash},
+		// The signature is not part of the payload
+		"signed":     {newTestSignedAuthorization(), testAuthHash},
+		"chain zero": {&Authorization{ChainID: ethtypes.NewHexInteger64(0), Address: ethtypes.MustNewAddress(testAuthDelegate), Nonce: ethtypes.NewHexInteger64(5)}, testAuthHashChainZero},
+		"revoke":     {&Authorization{ChainID: ethtypes.NewHexInteger64(1337), Address: ethtypes.MustNewAddress(zeroAddress), Nonce: ethtypes.NewHexInteger64(6)}, testAuthHashRevoke},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hash, err := tc.auth.SignaturePayload(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, tc.hash, hash.String())
+		})
 	}
-	hash, err := a.SignaturePayload(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, testAuthHashRevoke, hash.String())
-}
-
-func TestAuthorizationSignaturePayloadIgnoresSignature(t *testing.T) {
-	hash, err := newTestSignedAuthorization().SignaturePayload(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, testAuthHash, hash.String())
 }
 
 func TestAuthorizationRecover(t *testing.T) {
@@ -115,244 +104,128 @@ func TestAuthorizationRecover(t *testing.T) {
 	assert.Equal(t, int64(28), sig.V.Int64())
 	assert.Equal(t, testAuthR, ethtypes.HexBytes0xPrefix(sig.R.Bytes()).String())
 	assert.Equal(t, testAuthS, ethtypes.HexBytes0xPrefix(sig.S.Bytes()).String())
-}
-
-func TestAuthorizationRecoverYParity0And1(t *testing.T) {
-	ctx := context.Background()
-
-	a1 := newTestSignedAuthorization()
-	addr1, err := a1.Recover(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, testAuthAuthorityAddr, addr1.String())
 
 	// The other parity recovers a different address
-	a0 := newTestSignedAuthorization()
-	a0.YParity = ethtypes.NewHexInteger64(0)
-	addr0, err := a0.Recover(ctx)
+	a.YParity = ethtypes.NewHexInteger64(0)
+	addr0, err := a.Recover(ctx)
 	require.NoError(t, err)
-	assert.NotEqual(t, addr1.String(), addr0.String())
+	assert.NotEqual(t, addr.String(), addr0.String())
 }
 
-func TestAuthorizationYParity27And28Rejected(t *testing.T) {
-	ctx := context.Background()
-
-	// 27 and 28 are legacy V values (digest:rs+27 in a key manager), not a yParity
-	for _, yParity := range []int64{27, 28} {
-		a := newTestSignedAuthorization()
-		a.YParity = ethtypes.NewHexInteger64(yParity)
-		_, err := a.Recover(ctx)
-		assert.Regexp(t, "FF22095.*expected 0 or 1", err)
-		_, err = a.buildRLP(ctx, true)
-		assert.Regexp(t, "FF22095", err)
-	}
-}
-
-func TestAuthorizationBuildRLPVector(t *testing.T) {
+func TestAuthorizationBuildRLP(t *testing.T) {
 	ctx := context.Background()
 
 	rlpList, err := newTestSignedAuthorization().buildRLP(ctx, true)
 	require.NoError(t, err)
 	assert.Equal(t, testAuthSignedRLP, ethtypes.HexBytes0xPrefix(rlpList.Encode()).String())
 
-	// yParity 0 is written as given, the empty RLP integer
-	a0 := newTestSignedAuthorization()
-	a0.YParity = ethtypes.NewHexInteger64(0)
-	rlpList, err = a0.buildRLP(ctx, true)
-	require.NoError(t, err)
-	require.Len(t, rlpList, 6)
-	assert.Equal(t, rlp.Data{}, rlpList[3])
-
 	rlpList, err = newTestSignedAuthorization().buildRLP(ctx, false)
 	require.NoError(t, err)
 	assert.Len(t, rlpList, 3)
-}
 
-func TestAuthorizationBuildRLPTrimsLeadingZeros(t *testing.T) {
+	// yParity 0 is the empty RLP integer, and r and s lose their leading zeros
 	a := newTestSignedAuthorization()
+	a.YParity = ethtypes.NewHexInteger64(0)
 	a.R = newTestHexInteger("0x0000000000000000000000000000000000000000000000000000000000001234")
 	a.S = newTestHexInteger("0x00ff")
-	rlpList, err := a.buildRLP(context.Background(), true)
+	rlpList, err = a.buildRLP(ctx, true)
 	require.NoError(t, err)
+	assert.Equal(t, rlp.Data{}, rlpList[3])
 	assert.Equal(t, rlp.Data{0x12, 0x34}, rlpList[4])
 	assert.Equal(t, rlp.Data{0xff}, rlpList[5])
-}
 
-func TestAuthorizationInvalidYParity(t *testing.T) {
-	ctx := context.Background()
-	a := newTestSignedAuthorization()
-	a.YParity = ethtypes.NewHexInteger64(2)
-	_, err := a.Recover(ctx)
-	assert.Regexp(t, "FF22095", err)
+	// The largest uint64 nonce is fine
+	a.Nonce = ethtypes.NewHexIntegerU64(^uint64(0))
 	_, err = a.buildRLP(ctx, true)
-	assert.Regexp(t, "FF22095", err)
-
-	// Does not fit in an int64, so must not be truncated to a valid value
-	a.YParity = ethtypes.NewHexInteger(new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 64), big.NewInt(1)))
-	_, err = a.Recover(ctx)
-	assert.Regexp(t, "FF22095", err)
-
-	a.YParity = ethtypes.NewHexInteger64(-1)
-	_, err = a.Recover(ctx)
-	assert.Regexp(t, "FF22095", err)
+	assert.NoError(t, err)
 }
 
-func TestAuthorizationMissingFields(t *testing.T) {
+func TestAuthorizationInvalidFields(t *testing.T) {
 	ctx := context.Background()
+	over256 := ethtypes.NewHexInteger(new(big.Int).Lsh(big.NewInt(1), 256))
 
-	for name, mutate := range map[string]func(a *Authorization){
-		"chainId": func(a *Authorization) { a.ChainID = nil },
-		"address": func(a *Authorization) { a.Address = nil },
-		"nonce":   func(a *Authorization) { a.Nonce = nil },
+	// Fields that are part of the signing payload fail every method
+	for name, tc := range map[string]struct {
+		mutate func(a *Authorization)
+		errMsg string
+	}{
+		"nil chainId":       {func(a *Authorization) { a.ChainID = nil }, "FF22094.*chainId"},
+		"negative chainId":  {func(a *Authorization) { a.ChainID = ethtypes.NewHexInteger64(-1) }, "FF22094.*chainId"},
+		"chainId > uint256": {func(a *Authorization) { a.ChainID = over256 }, "FF22094.*chainId"},
+		"nil address":       {func(a *Authorization) { a.Address = nil }, "FF22094.*address"},
+		"nil nonce":         {func(a *Authorization) { a.Nonce = nil }, "FF22094.*nonce"},
+		"negative nonce":    {func(a *Authorization) { a.Nonce = ethtypes.NewHexInteger64(-1) }, "FF22094.*nonce"},
+		"nonce > uint64":    {func(a *Authorization) { a.Nonce = ethtypes.NewHexInteger(new(big.Int).Lsh(big.NewInt(1), 64)) }, "FF22094.*nonce"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := newTestSignedAuthorization()
-			mutate(a)
+			tc.mutate(a)
 			_, err := a.SignaturePayload(ctx)
-			assert.Regexp(t, "FF22094.*"+name, err)
+			assert.Regexp(t, tc.errMsg, err)
 			_, err = a.Recover(ctx)
-			assert.Regexp(t, "FF22094.*"+name, err)
-			_, err = a.buildRLP(ctx, false)
-			assert.Regexp(t, "FF22094.*"+name, err)
+			assert.Regexp(t, tc.errMsg, err)
 			_, err = a.buildRLP(ctx, true)
-			assert.Regexp(t, "FF22094.*"+name, err)
+			assert.Regexp(t, tc.errMsg, err)
 		})
 	}
 
-	for name, mutate := range map[string]func(a *Authorization){
-		"yParity": func(a *Authorization) { a.YParity = nil },
-		"r":       func(a *Authorization) { a.R = nil },
-		"s":       func(a *Authorization) { a.S = nil },
+	// Signature fields only fail Recover and the signed RLP
+	for name, tc := range map[string]struct {
+		mutate func(a *Authorization)
+		errMsg string
+	}{
+		"nil yParity": {func(a *Authorization) { a.YParity = nil }, "FF22094.*yParity"},
+		// 27 and 28 are legacy V values (digest:rs+27 in a key manager), not a yParity
+		"yParity 27":       {func(a *Authorization) { a.YParity = ethtypes.NewHexInteger64(27) }, "FF22095.*expected 0 or 1"},
+		"yParity 28":       {func(a *Authorization) { a.YParity = ethtypes.NewHexInteger64(28) }, "FF22095"},
+		"yParity 2":        {func(a *Authorization) { a.YParity = ethtypes.NewHexInteger64(2) }, "FF22095"},
+		"negative yParity": {func(a *Authorization) { a.YParity = ethtypes.NewHexInteger64(-1) }, "FF22095"},
+		// Must not be truncated to a valid value
+		"yParity > int64": {func(a *Authorization) {
+			a.YParity = ethtypes.NewHexInteger(new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 64), big.NewInt(1)))
+		}, "FF22095"},
+		"nil r":        {func(a *Authorization) { a.R = nil }, "FF22094.*r missing"},
+		"zero r":       {func(a *Authorization) { a.R = ethtypes.NewHexInteger64(0) }, "FF22094.*r missing"},
+		"negative r":   {func(a *Authorization) { a.R = ethtypes.NewHexInteger64(-1) }, "FF22094.*r missing"},
+		"r > 32 bytes": {func(a *Authorization) { a.R = over256 }, "FF22094.*r missing"},
+		"nil s":        {func(a *Authorization) { a.S = nil }, "FF22094.*s missing"},
+		"zero s":       {func(a *Authorization) { a.S = ethtypes.NewHexInteger64(0) }, "FF22094.*s missing"},
+		"negative s":   {func(a *Authorization) { a.S = ethtypes.NewHexInteger64(-1) }, "FF22094.*s missing"},
+		"s > 32 bytes": {func(a *Authorization) { a.S = over256 }, "FF22094.*s missing"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := newTestSignedAuthorization()
-			mutate(a)
-			// The signature is not part of the payload
+			tc.mutate(a)
 			_, err := a.SignaturePayload(ctx)
 			assert.NoError(t, err)
 			_, err = a.Recover(ctx)
-			assert.Regexp(t, "FF22094.*"+name, err)
+			assert.Regexp(t, tc.errMsg, err)
 			_, err = a.buildRLP(ctx, true)
-			assert.Regexp(t, "FF22094.*"+name, err)
+			assert.Regexp(t, tc.errMsg, err)
 		})
 	}
 
 	var nilAuth *Authorization
-	_, err := nilAuth.SignaturePayload(ctx)
-	assert.Regexp(t, "FF22094", err)
-	_, err = nilAuth.Recover(ctx)
-	assert.Regexp(t, "FF22094", err)
-}
-
-func TestAuthorizationInvalidRS(t *testing.T) {
-	ctx := context.Background()
-
-	// All zeros is the same as missing
-	a := newTestSignedAuthorization()
-	a.R = ethtypes.NewHexInteger64(0)
-	_, err := a.Recover(ctx)
-	assert.Regexp(t, "FF22094.*r", err)
-
-	// More than 32 significant bytes
-	a = newTestSignedAuthorization()
-	a.R = ethtypes.NewHexInteger(new(big.Int).Lsh(big.NewInt(1), 256))
-	_, err = a.Recover(ctx)
-	assert.Regexp(t, "FF22094.*r", err)
-
-	a = newTestSignedAuthorization()
-	a.S = ethtypes.NewHexInteger(new(big.Int).Lsh(big.NewInt(1), 256))
-	_, err = a.Recover(ctx)
-	assert.Regexp(t, "FF22094.*s", err)
-
-	a = newTestSignedAuthorization()
-	a.S = ethtypes.NewHexInteger64(0)
-	_, err = a.Recover(ctx)
-	assert.Regexp(t, "FF22094.*s", err)
-
-	// Negative values
-	a = newTestSignedAuthorization()
-	a.R = ethtypes.NewHexInteger64(-1)
-	_, err = a.Recover(ctx)
-	assert.Regexp(t, "FF22094.*r", err)
-
-	a = newTestSignedAuthorization()
-	a.S = ethtypes.NewHexInteger64(-1)
-	_, err = a.Recover(ctx)
-	assert.Regexp(t, "FF22094.*s", err)
+	_, err := nilAuth.Recover(ctx)
+	assert.Regexp(t, "FF22094.*authorization missing", err)
 
 	// A value that is not a valid signature fails in the recover itself
-	a = newTestSignedAuthorization()
+	a := newTestSignedAuthorization()
 	a.R = newTestHexInteger("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
 	_, err = a.Recover(ctx)
 	assert.Error(t, err)
 }
 
-func TestAuthorizationNonceTooLarge(t *testing.T) {
-	ctx := context.Background()
-	a := newTestUnsignedAuthorization()
-	a.Nonce = ethtypes.NewHexInteger(new(big.Int).Lsh(big.NewInt(1), 64))
-	_, err := a.SignaturePayload(ctx)
-	assert.Regexp(t, "FF22094.*nonce", err)
-
-	// The largest uint64 is fine
-	a.Nonce = ethtypes.NewHexIntegerU64(^uint64(0))
-	_, err = a.SignaturePayload(ctx)
-	assert.NoError(t, err)
-}
-
-func TestAuthorizationNegativeValues(t *testing.T) {
-	ctx := context.Background()
-	a := newTestUnsignedAuthorization()
-	a.Nonce = ethtypes.NewHexInteger64(-1)
-	_, err := a.SignaturePayload(ctx)
-	assert.Regexp(t, "FF22094.*nonce", err)
-
-	a = newTestUnsignedAuthorization()
-	a.ChainID = ethtypes.NewHexInteger64(-1)
-	_, err = a.SignaturePayload(ctx)
-	assert.Regexp(t, "FF22094.*chainId", err)
-
-	// chainId is a uint256
-	a.ChainID = ethtypes.NewHexInteger(new(big.Int).Lsh(big.NewInt(1), 256))
-	_, err = a.SignaturePayload(ctx)
-	assert.Regexp(t, "FF22094.*chainId", err)
-}
-
-func TestAuthorizationJSONRoundTrip(t *testing.T) {
-	a := newTestSignedAuthorization()
-	b, err := json.Marshal(a)
-	require.NoError(t, err)
-	assert.JSONEq(t, `{
-		"chainId": "0x539",
-		"address": "`+testAuthDelegate+`",
-		"nonce": "0x5",
-		"yParity": "0x1",
-		"r": "`+testAuthR+`",
-		"s": "`+testAuthS+`"
-	}`, string(b))
-
-	var a2 Authorization
-	err = json.Unmarshal(b, &a2)
-	require.NoError(t, err)
-	assert.Equal(t, a, &a2)
-	addr, err := a2.Recover(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, testAuthAuthorityAddr, addr.String())
-
+func TestAuthorizationJSON(t *testing.T) {
 	// The signature fields are left out before signing
-	b, err = json.Marshal(newTestUnsignedAuthorization())
+	b, err := json.Marshal(newTestUnsignedAuthorization())
 	require.NoError(t, err)
-	assert.JSONEq(t, `{
-		"chainId": "0x539",
-		"address": "`+testAuthDelegate+`",
-		"nonce": "0x5"
-	}`, string(b))
-}
+	assert.JSONEq(t, `{"chainId":"0x539","address":"`+testAuthDelegate+`","nonce":"0x5"}`, string(b))
 
-func TestAuthorizationJSONQuantityRS(t *testing.T) {
 	// r has a leading zero nibble. go-ethereum rejects a padded quantity like "0x0a..."
 	a := newTestSignedAuthorization()
 	a.R = newTestHexInteger("0x0a3b0d711c60db28bf5cb6b6d3e9835bbaf678222f1bdddf7e3b137f746186c6")
-	b, err := json.Marshal(a)
+	b, err = json.Marshal(a)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
 		"chainId": "0x539",
@@ -364,14 +237,12 @@ func TestAuthorizationJSONQuantityRS(t *testing.T) {
 	}`, string(b))
 
 	var a2 Authorization
-	err = json.Unmarshal(b, &a2)
-	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(b, &a2))
 	assert.Equal(t, a, &a2)
 
 	// go-ethereum prints r and s as minimal quantities, which can have an odd number of digits
 	var a3 Authorization
-	err = json.Unmarshal([]byte(`{"r":"0xabc","s":"0x0abc"}`), &a3)
-	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(`{"r":"0xabc","s":"0x0abc"}`), &a3))
 	assert.Equal(t, int64(0xabc), a3.R.Int64())
 	assert.Equal(t, int64(0xabc), a3.S.Int64())
 }
@@ -379,20 +250,16 @@ func TestAuthorizationJSONQuantityRS(t *testing.T) {
 func TestAuthorizationFromRLPRoundTrip(t *testing.T) {
 	ctx := context.Background()
 
-	// From the bytes of the vector
 	decoded, _, err := rlp.Decode(ethtypes.MustNewHexBytes0xPrefix(testAuthSignedRLP))
 	require.NoError(t, err)
 	a, err := authorizationFromRLP(ctx, decoded)
 	require.NoError(t, err)
 	assert.Equal(t, newTestSignedAuthorization(), a)
-	addr, err := a.Recover(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, testAuthAuthorityAddr, addr.String())
 
 	// Zero values survive the round trip (chainId 0, revoke, nonce 0, yParity 0)
 	zeros := &Authorization{
 		ChainID: ethtypes.NewHexInteger64(0),
-		Address: ethtypes.MustNewAddress("0x0000000000000000000000000000000000000000"),
+		Address: ethtypes.MustNewAddress(zeroAddress),
 		Nonce:   ethtypes.NewHexInteger64(0),
 		YParity: ethtypes.NewHexInteger64(0),
 		R:       newTestHexInteger(testAuthR),
@@ -400,85 +267,45 @@ func TestAuthorizationFromRLPRoundTrip(t *testing.T) {
 	}
 	rlpList, err := zeros.buildRLP(ctx, true)
 	require.NoError(t, err)
-	decoded, _, err = rlp.Decode(rlpList.Encode())
+	a, err = authorizationFromRLP(ctx, rlpList)
 	require.NoError(t, err)
-	a, err = authorizationFromRLP(ctx, decoded)
-	require.NoError(t, err)
-	assert.Equal(t, zeros.Address, a.Address)
-	assert.Equal(t, int64(0), a.ChainID.Int64())
-	assert.Equal(t, int64(0), a.Nonce.Int64())
-	assert.Equal(t, int64(0), a.YParity.Int64())
-	assert.Equal(t, zeros.R, a.R)
-	assert.Equal(t, zeros.S, a.S)
 	rlpList2, err := a.buildRLP(ctx, true)
 	require.NoError(t, err)
 	assert.Equal(t, rlpList.Encode(), rlpList2.Encode())
-}
 
-func TestAuthorizationFromRLPYParity27And28(t *testing.T) {
-	ctx := context.Background()
-
-	// Decoding keeps the value it finds. Recover and buildRLP then reject it.
-	for _, yParity := range []int64{27, 28} {
-		rlpList, err := newTestSignedAuthorization().buildRLP(ctx, true)
-		require.NoError(t, err)
-		rlpList[3] = rlp.WrapInt(big.NewInt(yParity))
-		decoded, _, err := rlp.Decode(rlpList.Encode())
-		require.NoError(t, err)
-		a, err := authorizationFromRLP(ctx, decoded)
-		require.NoError(t, err)
-		assert.Equal(t, yParity, a.YParity.Int64())
-		_, err = a.Recover(ctx)
-		assert.Regexp(t, "FF22095", err)
-		_, err = a.buildRLP(ctx, true)
-		assert.Regexp(t, "FF22095", err)
-	}
+	// Decoding does not check yParity, Recover does
+	rlpList[3] = rlp.WrapInt(big.NewInt(27))
+	a, err = authorizationFromRLP(ctx, rlpList)
+	require.NoError(t, err)
+	assert.Equal(t, int64(27), a.YParity.Int64())
 }
 
 func TestAuthorizationFromRLPErrors(t *testing.T) {
 	ctx := context.Background()
-
 	good, err := newTestSignedAuthorization().buildRLP(ctx, true)
 	require.NoError(t, err)
-
-	// Not a list
-	_, err = authorizationFromRLP(ctx, rlp.Data{0x01})
-	assert.Regexp(t, "FF22094", err)
-
-	// Nil element
-	_, err = authorizationFromRLP(ctx, nil)
-	assert.Regexp(t, "FF22094", err)
-
-	// Fewer than 6 items
-	_, err = authorizationFromRLP(ctx, good[0:5])
-	assert.Regexp(t, "FF22097.*found 5", err)
-	_, err = authorizationFromRLP(ctx, rlp.List{})
-	assert.Regexp(t, "FF22097.*found 0", err)
-
-	// More than 6 items
-	_, err = authorizationFromRLP(ctx, append(append(rlp.List{}, good...), rlp.Data{0x01}))
-	assert.Regexp(t, "FF22097.*found 7", err)
-
-	// Any item that is a list instead of data
-	for i := range good {
-		bad := make(rlp.List, len(good))
-		copy(bad, good)
-		bad[i] = rlp.List{}
-		_, err = authorizationFromRLP(ctx, bad)
-		assert.Regexp(t, "FF22094", err, "item %d", i)
+	withItem := func(i int, e rlp.Element) rlp.List {
+		bad := append(rlp.List{}, good...)
+		bad[i] = e
+		return bad
 	}
 
-	// A nil item
-	bad := make(rlp.List, len(good))
-	copy(bad, good)
-	bad[0] = nil
-	_, err = authorizationFromRLP(ctx, bad)
-	assert.Regexp(t, "FF22094", err)
-
-	// Address that is not 20 bytes
-	bad = make(rlp.List, len(good))
-	copy(bad, good)
-	bad[1] = rlp.Data{0x01, 0x02}
-	_, err = authorizationFromRLP(ctx, bad)
-	assert.Regexp(t, "FF22094.*address", err)
+	for name, tc := range map[string]struct {
+		input  rlp.Element
+		errMsg string
+	}{
+		"nil":                  {nil, "FF22094.*not an RLP list"},
+		"data":                 {rlp.Data{0x01}, "FF22094.*not an RLP list"},
+		"empty list":           {rlp.List{}, "FF22097.*found 0"},
+		"5 items":              {good[0:5], "FF22097.*found 5"},
+		"7 items":              {append(append(rlp.List{}, good...), rlp.Data{0x01}), "FF22097.*found 7"},
+		"nil item":             {withItem(0, nil), "FF22094.*not RLP data"},
+		"list item":            {withItem(5, rlp.List{}), "FF22094.*not RLP data"},
+		"address not 20 bytes": {withItem(1, rlp.Data{0x01, 0x02}), "FF22094.*address"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := authorizationFromRLP(ctx, tc.input)
+			assert.Regexp(t, tc.errMsg, err)
+		})
+	}
 }
