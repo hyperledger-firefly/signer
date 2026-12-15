@@ -47,10 +47,11 @@ func (sp *TransactionSignaturePayload) Hash() ethtypes.HexBytes0xPrefix {
 }
 
 const (
-	TransactionTypeLegacy byte = 0x00
-	TransactionType2930   byte = 0x01 // unused
-	TransactionType1559   byte = 0x02
-	TransactionType7702   byte = 0x04
+	TransactionTypeLegacy  byte = 0x00
+	TransactionType2930    byte = 0x01 // unused
+	TransactionType1559    byte = 0x02
+	TransactionType7702    byte = 0x04
+	TransactionTypeSetCode      = TransactionType7702
 )
 
 type Transaction struct {
@@ -395,6 +396,29 @@ func recoverCommon(tx *Transaction, message []byte, chainID int64, v int64, r, s
 	}, nil
 }
 
+// checkChainID compares the encoded chain ID as a big integer, so a value that does not
+// fit in an int64 cannot be truncated into a match.
+func checkChainID(ctx context.Context, e rlp.Element, chainID int64) error {
+	encodedChainID := e.ToData().IntOrZero()
+	if !encodedChainID.IsInt64() || encodedChainID.Int64() != chainID {
+		return i18n.NewError(ctx, signermsgs.MsgInvalidChainID, chainID, encodedChainID)
+	}
+	return nil
+}
+
+// yParityFromRLP returns the y parity of a typed transaction signature, which must be 0 or 1.
+func yParityFromRLP(e rlp.Element) (int64, bool) {
+	d, ok := e.(rlp.Data)
+	if !ok {
+		return 0, false
+	}
+	yParity := d.IntOrZero()
+	if !yParity.IsInt64() || (yParity.Int64() != 0 && yParity.Int64() != 1) {
+		return 0, false
+	}
+	return yParity.Int64(), true
+}
+
 func decodeEIP1559SignaturePayload(ctx context.Context, rawTx ethtypes.HexBytes0xPrefix, chainID int64, rlpMinLen int) (rlp.List, *Transaction, error) {
 	if len(rawTx) == 0 || rawTx[0] != TransactionType1559 {
 		return nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidEIP1559Transaction, "TransactionType")
@@ -412,9 +436,8 @@ func decodeEIP1559SignaturePayload(ctx context.Context, rawTx ethtypes.HexBytes0
 		log.L(ctx).Errorf("Invalid EIP-1559 transaction data (%d RLP elements)", rlpList)
 		return nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidEIP1559Transaction, "EOF")
 	}
-	encodedChainID := rlpList[0].ToData().IntOrZero().Int64()
-	if encodedChainID != chainID {
-		return nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidChainID, chainID, encodedChainID)
+	if err := checkChainID(ctx, rlpList[0], chainID); err != nil {
+		return nil, nil, err
 	}
 	return rlpList, &Transaction{
 		Nonce:                (*ethtypes.HexInteger)(rlpList[1].ToData().Int()),
@@ -440,10 +463,16 @@ func RecoverEIP1559Transaction(ctx context.Context, rawTx ethtypes.HexBytes0xPre
 		return nil, nil, err
 	}
 
+	yParity, ok := yParityFromRLP(rlpList[9])
+	if !ok {
+		log.L(ctx).Errorf("Invalid EIP-1559 transaction data '%s': yParity must be 0 or 1", rawTx)
+		return nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidEIP1559Transaction, "yParity must be 0 or 1")
+	}
+
 	return recoverCommon(tx,
 		append([]byte{TransactionType1559}, (rlpList[0:9]).Encode()...),
 		chainID,
-		rlpList[9].ToData().Int().Int64(),
+		yParity,
 		rlpList[10].ToData().BytesNotNil(),
 		rlpList[11].ToData().BytesNotNil(),
 	)
@@ -473,9 +502,8 @@ func decodeEIP7702SignaturePayload(ctx context.Context, rawTx ethtypes.HexBytes0
 		log.L(ctx).Errorf("Invalid EIP-7702 transaction data (%d RLP elements)", len(rlpList))
 		return nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidEIP7702Transaction, "EOF")
 	}
-	encodedChainID := rlpList[0].ToData().IntOrZero().Int64()
-	if encodedChainID != chainID {
-		return nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidChainID, chainID, encodedChainID)
+	if err := checkChainID(ctx, rlpList[0], chainID); err != nil {
+		return nil, nil, err
 	}
 	// A type 4 transaction cannot create a contract
 	to := rlpList[5].ToData().Address()
@@ -518,7 +546,8 @@ func RecoverEIP7702Transaction(ctx context.Context, rawTx ethtypes.HexBytes0xPre
 	}
 
 	// An r or s longer than 32 bytes cannot be a signature, and must not reach the recovery
-	yParity, okY := rlpList[10].(rlp.Data)
+	// y parity must be exactly 0 or 1, the legacy 27/28 and EIP-155 V values are not allowed
+	yParity, okY := yParityFromRLP(rlpList[10])
 	r, okR := rlpList[11].(rlp.Data)
 	s, okS := rlpList[12].(rlp.Data)
 	if !okY || !okR || !okS || len(r) > 32 || len(s) > 32 {
@@ -529,7 +558,7 @@ func RecoverEIP7702Transaction(ctx context.Context, rawTx ethtypes.HexBytes0xPre
 	return recoverCommon(tx,
 		append([]byte{TransactionType7702}, (rlpList[0:10]).Encode()...),
 		chainID,
-		yParity.IntOrZero().Int64(),
+		yParity,
 		r,
 		s,
 	)

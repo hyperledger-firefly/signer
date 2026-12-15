@@ -20,6 +20,7 @@ import (
 	"context"
 	"math/big"
 
+	btcec "github.com/btcsuite/btcd/btcec/v2" // ISC licensed
 	"github.com/hyperledger-firefly/common/pkg/i18n"
 	"github.com/hyperledger-firefly/signer/internal/signermsgs"
 	"github.com/hyperledger-firefly/signer/pkg/ethtypes"
@@ -30,6 +31,9 @@ import (
 
 // authorizationSignaturePrefix is the EIP-7702 prefix byte of the authorization signing payload
 const authorizationSignaturePrefix byte = 0x05
+
+// secp256k1HalfN is secp256k1n/2. EIP-7702 requires s <= secp256k1n/2
+var secp256k1HalfN = new(big.Int).Rsh(btcec.S256().N, 1)
 
 // Authorization is one entry of the authorization list of an EIP-7702 (type 4) transaction.
 // The authority (the account that gets the delegation) signs chainId, address and nonce.
@@ -87,8 +91,11 @@ func (a *Authorization) signature(ctx context.Context) (yParity int64, r, s []by
 	if a.R == nil || a.R.BigInt().Sign() <= 0 || a.R.BigInt().BitLen() > 256 {
 		return 0, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidAuthorization, "r missing or longer than 32 bytes")
 	}
-	if a.S == nil || a.S.BigInt().Sign() <= 0 || a.S.BigInt().BitLen() > 256 {
-		return 0, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidAuthorization, "s missing or longer than 32 bytes")
+	if a.S == nil || a.S.BigInt().Sign() <= 0 {
+		return 0, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidAuthorization, "s missing")
+	}
+	if a.S.BigInt().Cmp(secp256k1HalfN) > 0 {
+		return 0, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidAuthorization, "s greater than secp256k1n/2")
 	}
 	return a.YParity.Int64(), a.R.BigInt().Bytes(), a.S.BigInt().Bytes(), nil
 }

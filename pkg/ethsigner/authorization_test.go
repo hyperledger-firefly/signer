@@ -191,7 +191,11 @@ func TestAuthorizationInvalidFields(t *testing.T) {
 		"nil s":        {func(a *Authorization) { a.S = nil }, "FF22094.*s missing"},
 		"zero s":       {func(a *Authorization) { a.S = ethtypes.NewHexInteger64(0) }, "FF22094.*s missing"},
 		"negative s":   {func(a *Authorization) { a.S = ethtypes.NewHexInteger64(-1) }, "FF22094.*s missing"},
-		"s > 32 bytes": {func(a *Authorization) { a.S = over256 }, "FF22094.*s missing"},
+		"s > 32 bytes": {func(a *Authorization) { a.S = over256 }, "FF22094.*s greater than secp256k1n/2"},
+		// EIP-7702 requires a low s, the chain skips an authorization with s > secp256k1n/2
+		"s > secp256k1n/2": {func(a *Authorization) {
+			a.S = ethtypes.NewHexInteger(new(big.Int).Add(secp256k1HalfN, big.NewInt(1)))
+		}, "FF22094.*s greater than secp256k1n/2"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := newTestSignedAuthorization()

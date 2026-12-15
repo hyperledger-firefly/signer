@@ -355,11 +355,32 @@ func TestRecoverEIP1559Signature(t *testing.T) {
 		rlp.WrapInt(big.NewInt(777)),
 		rlp.WrapInt(big.NewInt(888)),
 		rlp.WrapInt(big.NewInt(999)),
-		rlp.WrapInt(big.NewInt(111)),
+		rlp.WrapInt(big.NewInt(1)),
 		rlp.WrapInt(big.NewInt(223)),
 		rlp.WrapInt(big.NewInt(333)),
 	}).Encode()...), 1001)
 	assert.Regexp(t, "invalid", err)
+}
+
+func TestRecoverEIP1559BadYParityOrChainID(t *testing.T) {
+	buildTx := func(chainID, yParity *big.Int) []byte {
+		rlpList := rlp.List{rlp.WrapInt(chainID)}
+		for i := 0; i < 8; i++ {
+			rlpList = append(rlpList, rlp.WrapInt(big.NewInt(1)))
+		}
+		rlpList = append(rlpList, rlp.WrapInt(yParity), rlp.WrapInt(big.NewInt(223)), rlp.WrapInt(big.NewInt(333)))
+		return append([]byte{TransactionType1559}, rlpList.Encode()...)
+	}
+
+	// 27 and 28 are legacy V values, a typed transaction only allows 0 or 1
+	_, _, err := RecoverEIP1559Transaction(context.Background(), buildTx(big.NewInt(1001), big.NewInt(27)), 1001)
+	assert.Regexp(t, "FF22084.*yParity must be 0 or 1", err)
+	_, _, err = RecoverEIP1559Transaction(context.Background(), buildTx(big.NewInt(1001), new(big.Int).Lsh(big.NewInt(1), 64)), 1001)
+	assert.Regexp(t, "FF22084.*yParity must be 0 or 1", err)
+
+	// Must not be truncated to the right chain ID
+	_, _, err = RecoverEIP1559Transaction(context.Background(), buildTx(new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 64), big.NewInt(1001)), big.NewInt(0)), 1001)
+	assert.Regexp(t, "FF22086", err)
 }
 
 // Vectors generated with go-ethereum v1.17.6 (types.SignSetCode, types.NewPragueSigner)
@@ -554,7 +575,7 @@ func TestRecoverEIP7702BadPrefixOrChain(t *testing.T) {
 	assert.Regexp(t, "FF22096.*TransactionType", err)
 
 	_, _, err = RecoverEIP7702Transaction(ctx, rawTx, 1)
-	assert.Regexp(t, "FF22086.*expected=1 actual=1,337", err)
+	assert.Regexp(t, "FF22086.*expected=1 actual=1337", err)
 }
 
 func TestRecoverEIP7702Malformed(t *testing.T) {
@@ -592,7 +613,11 @@ func TestRecoverEIP7702Malformed(t *testing.T) {
 			return rlp.List{authTuple(rlpList), rlp.List{}}
 		}), "FF22096.*FF22097.*found 0"},
 		{"signature y parity is a list", set(10, value(rlp.List{})), "FF22096.*signature"},
-		{"signature y parity is 99", set(10, value(rlp.WrapInt(big.NewInt(99)))), "invalid V value"},
+		// Must not be truncated to the right chain ID
+		{"chain ID > int64", set(0, value(rlp.WrapInt(new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 64), big.NewInt(1337))))), "FF22086"},
+		{"signature y parity is 99", set(10, value(rlp.WrapInt(big.NewInt(99)))), "FF22096.*signature"},
+		// 27 and 28 are legacy V values, a typed transaction only allows 0 or 1
+		{"signature y parity is 27", set(10, value(rlp.WrapInt(big.NewInt(27)))), "FF22096.*signature"},
 		{"signature r is a list", set(11, value(rlp.List{})), "FF22096.*signature"},
 		{"signature r is 33 bytes", set(11, prefixed(11)), "FF22096.*signature"},
 		{"signature s is 33 bytes", set(12, prefixed(12)), "FF22096.*signature"},
