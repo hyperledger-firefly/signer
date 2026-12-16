@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/sha3"
 )
 
 func TestEncodeExistingLegacyEIP155(t *testing.T) {
@@ -354,9 +355,278 @@ func TestRecoverEIP1559Signature(t *testing.T) {
 		rlp.WrapInt(big.NewInt(777)),
 		rlp.WrapInt(big.NewInt(888)),
 		rlp.WrapInt(big.NewInt(999)),
-		rlp.WrapInt(big.NewInt(111)),
+		rlp.WrapInt(big.NewInt(1)),
 		rlp.WrapInt(big.NewInt(223)),
 		rlp.WrapInt(big.NewInt(333)),
 	}).Encode()...), 1001)
 	assert.Regexp(t, "invalid", err)
+}
+
+func TestRecoverEIP1559BadYParityOrChainID(t *testing.T) {
+	buildTx := func(chainID, yParity *big.Int) []byte {
+		rlpList := rlp.List{rlp.WrapInt(chainID)}
+		for i := 0; i < 8; i++ {
+			rlpList = append(rlpList, rlp.WrapInt(big.NewInt(1)))
+		}
+		rlpList = append(rlpList, rlp.WrapInt(yParity), rlp.WrapInt(big.NewInt(223)), rlp.WrapInt(big.NewInt(333)))
+		return append([]byte{TransactionType1559}, rlpList.Encode()...)
+	}
+
+	// 27 and 28 are legacy V values, a typed transaction only allows 0 or 1
+	_, _, err := RecoverEIP1559Transaction(context.Background(), buildTx(big.NewInt(1001), big.NewInt(27)), 1001)
+	assert.Regexp(t, "FF22084.*yParity must be 0 or 1", err)
+	_, _, err = RecoverEIP1559Transaction(context.Background(), buildTx(big.NewInt(1001), new(big.Int).Lsh(big.NewInt(1), 64)), 1001)
+	assert.Regexp(t, "FF22084.*yParity must be 0 or 1", err)
+
+	// Must not be truncated to the right chain ID
+	_, _, err = RecoverEIP1559Transaction(context.Background(), buildTx(new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 64), big.NewInt(1001)), big.NewInt(0)), 1001)
+	assert.Regexp(t, "FF22086", err)
+}
+
+// Vectors generated with go-ethereum v1.17.6 (types.SignSetCode, types.NewPragueSigner)
+const (
+	test7702SponsorKey  = "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318"
+	test7702SponsorAddr = "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23"
+	test7702SigHash     = "0x5b649adfc1b71ab7f322bb99caf88cf11c4369c5183c365192c4b66b5ab0cee3"
+	test7702RawTx       = "0x04f8d282053907843b9aca008504a817c800830186a0945fbdb2315678afecb367f032d93f642f64180aa38084deadbeefc0f85ef85c8205399463c0c19a282a1b52b07dd5a65b58948a07dae32b0501a0cc3b0d711c60db28bf5cb6b6d3e9835bbaf678222f1bdddf7e3b137f746186c6a06963e084f1d7a3e02ee153a65718e10d204a45bd7583be3f837f02f26e50d0ac01a0bdb1514e76c3aecd3853d606eb61931ddb0a6904e86f0e2aae591d79df840834a05107a430e7f2806134990ea6e76e346bb87fbaabe6d61114df01fd9a8854d354"
+	test7702TxHash      = "0x1eb8719e44ed3d48695828012015af3e19d8c4fceb4a52cf7ad7b43daa57a145"
+)
+
+func newTest7702Transaction() *Transaction {
+	return &Transaction{
+		Nonce:                ethtypes.NewHexInteger64(7),
+		MaxPriorityFeePerGas: ethtypes.NewHexInteger64(1000000000),
+		MaxFeePerGas:         ethtypes.NewHexInteger64(20000000000),
+		GasLimit:             ethtypes.NewHexInteger64(100000),
+		To:                   ethtypes.MustNewAddress("0x5fbdb2315678afecb367f032d93f642f64180aa3"),
+		Value:                ethtypes.NewHexInteger64(0),
+		Data:                 ethtypes.MustNewHexBytes0xPrefix("0xdeadbeef"),
+		AuthorizationList:    []*Authorization{newTestSignedAuthorization()},
+	}
+}
+
+func newTest7702Sponsor(t *testing.T) *secp256k1.KeyPair {
+	keypair, err := secp256k1.NewSecp256k1KeyPair(ethtypes.MustNewHexBytes0xPrefix(test7702SponsorKey))
+	require.NoError(t, err)
+	return keypair
+}
+
+func keccak(b []byte) string {
+	h := sha3.NewLegacyKeccak256()
+	h.Write(b)
+	return ethtypes.HexBytes0xPrefix(h.Sum(nil)).String()
+}
+
+func TestSignEIP7702Vector(t *testing.T) {
+	sponsor := newTest7702Sponsor(t)
+	txn := newTest7702Transaction()
+
+	sp, err := txn.SignaturePayloadEIP7702(context.Background(), 1337)
+	require.NoError(t, err)
+	assert.Equal(t, test7702SigHash, sp.Hash().String())
+
+	raw, err := txn.SignEIP7702(sponsor, 1337)
+	require.NoError(t, err)
+	assert.Equal(t, test7702RawTx, ethtypes.HexBytes0xPrefix(raw).String())
+	assert.Equal(t, test7702TxHash, keccak(raw))
+
+	// The signature can come from somewhere else
+	sig, err := sponsor.SignDirect(sp.Hash())
+	require.NoError(t, err)
+	raw, err = txn.FinalizeEIP7702WithSignature(sp, sig)
+	require.NoError(t, err)
+	assert.Equal(t, test7702RawTx, ethtypes.HexBytes0xPrefix(raw).String())
+
+	// An authorization list picks type 4, even with no EIP-1559 fees set
+	txn.MaxPriorityFeePerGas = nil
+	txn.MaxFeePerGas = nil
+	raw, err = txn.Sign(sponsor, 1337)
+	require.NoError(t, err)
+	assert.Equal(t, TransactionType7702, raw[0])
+}
+
+func TestBuild7702Errors(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		mutate func(txn *Transaction)
+		errMsg string
+	}{
+		{"nil authorization list", func(txn *Transaction) { txn.AuthorizationList = nil }, "FF22098"},
+		{"empty authorization list", func(txn *Transaction) { txn.AuthorizationList = []*Authorization{} }, "FF22098"},
+		{"nil to", func(txn *Transaction) { txn.To = nil }, "FF22099"},
+		{"nil authorization", func(txn *Transaction) { txn.AuthorizationList[0] = nil }, "FF22096.*FF22094"},
+		{"second authorization with bad yParity", func(txn *Transaction) {
+			bad := newTestSignedAuthorization()
+			bad.YParity = ethtypes.NewHexInteger64(27)
+			txn.AuthorizationList = append(txn.AuthorizationList, bad)
+		}, "FF22096.*FF22095"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			txn := newTest7702Transaction()
+			tc.mutate(txn)
+
+			_, err := txn.SignaturePayloadEIP7702(ctx, 1337)
+			assert.Regexp(t, tc.errMsg, err)
+
+			_, err = txn.SignEIP7702(newTest7702Sponsor(t), 1337)
+			assert.Regexp(t, tc.errMsg, err)
+		})
+	}
+}
+
+func TestSignEIP7702SignerErrors(t *testing.T) {
+	_, err := newTest7702Transaction().SignEIP7702(nil, 1337)
+	assert.Regexp(t, "FF22064", err)
+
+	msn := &secp256k1mocks.Signer{}
+	msn.On("Sign", mock.Anything).Return(nil, fmt.Errorf("pop"))
+	_, err = newTest7702Transaction().SignEIP7702(msn, 1337)
+	assert.Regexp(t, "pop", err)
+
+	txn := newTest7702Transaction()
+	sp, err := txn.SignaturePayloadEIP7702(context.Background(), 1337)
+	require.NoError(t, err)
+	_, err = txn.FinalizeEIP7702WithSignature(sp, &secp256k1.SignatureData{V: big.NewInt(99), R: big.NewInt(1), S: big.NewInt(1)})
+	// The error comes from secp256k1, which has no FF code for it
+	assert.Regexp(t, "cannot recover Y-parity value from V = 99", err)
+}
+
+// decodeTest7702RLP returns the 13 RLP items of the signed type-4 vector, for tests to change
+func decodeTest7702RLP(t *testing.T) rlp.List {
+	decoded, _, err := rlp.Decode(ethtypes.MustNewHexBytes0xPrefix(test7702RawTx)[1:])
+	require.NoError(t, err)
+	require.Len(t, decoded, 13)
+	return decoded.(rlp.List)
+}
+
+func TestRecoverEIP7702Vector(t *testing.T) {
+	ctx := context.Background()
+	rawTx := ethtypes.MustNewHexBytes0xPrefix(test7702RawTx)
+	for name, recover := range map[string]func(context.Context, ethtypes.HexBytes0xPrefix, int64) (*ethtypes.Address0xHex, *TransactionWithOriginalPayload, error){
+		"RecoverEIP7702Transaction": RecoverEIP7702Transaction,
+		"RecoverRawTransaction":     RecoverRawTransaction,
+	} {
+		t.Run(name, func(t *testing.T) {
+			signer, tx, err := recover(ctx, rawTx, 1337)
+			require.NoError(t, err)
+			assert.Equal(t, test7702SponsorAddr, signer.String())
+			// The payload is the signed message, 0x04 then the RLP list with no signature
+			assert.Equal(t, test7702SigHash, keccak(tx.Payload))
+
+			jsonExpected, err := json.Marshal(newTest7702Transaction())
+			require.NoError(t, err)
+			jsonActual, err := json.Marshal(tx.Transaction)
+			require.NoError(t, err)
+			assert.JSONEq(t, string(jsonExpected), string(jsonActual))
+
+			authority, err := tx.AuthorizationList[0].Recover(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, testAuthAuthorityAddr, authority.String())
+		})
+	}
+}
+
+func TestRecoverEIP7702RoundTrip(t *testing.T) {
+	// Two authorizations, a value and a zero nonce, so this is not the vector again
+	txIn := newTest7702Transaction()
+	txIn.Nonce = ethtypes.NewHexInteger64(0)
+	txIn.Value = ethtypes.NewHexInteger64(12345)
+	revoke := newTestSignedAuthorization()
+	revoke.ChainID = ethtypes.NewHexInteger64(0)
+	revoke.Address = ethtypes.MustNewAddress(zeroAddress)
+	revoke.YParity = ethtypes.NewHexInteger64(0)
+	txIn.AuthorizationList = append(txIn.AuthorizationList, revoke)
+
+	sponsor := newTest7702Sponsor(t)
+	raw, err := txIn.SignEIP7702(sponsor, 1337)
+	require.NoError(t, err)
+
+	signer, txOut, err := RecoverRawTransaction(context.Background(), raw, 1337)
+	require.NoError(t, err)
+	assert.Equal(t, sponsor.Address.String(), signer.String())
+
+	jsonIn, err := json.Marshal(txIn)
+	require.NoError(t, err)
+	jsonOut, err := json.Marshal(txOut.Transaction)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(jsonIn), string(jsonOut))
+
+	// A changed field recovers a different sender
+	rlpList := decodeTest7702RLP(t)
+	rlpList[1] = rlp.WrapInt(big.NewInt(8))
+	signer, _, err = RecoverEIP7702Transaction(context.Background(), append([]byte{TransactionType7702}, rlpList.Encode()...), 1337)
+	require.NoError(t, err)
+	assert.NotEqual(t, test7702SponsorAddr, signer.String())
+}
+
+func TestRecoverEIP7702BadPrefixOrChain(t *testing.T) {
+	ctx := context.Background()
+	rawTx := ethtypes.MustNewHexBytes0xPrefix(test7702RawTx)
+
+	// Every prefix of the vector is an error, and none of them panic
+	for i := 0; i < len(rawTx); i++ {
+		_, _, err := RecoverEIP7702Transaction(ctx, rawTx[0:i], 1337)
+		assert.Regexp(t, "FF22096", err, "length %d", i)
+	}
+
+	// A type 2 prefix is not accepted here
+	_, _, err := RecoverEIP7702Transaction(ctx, []byte{TransactionType1559}, 1337)
+	assert.Regexp(t, "FF22096.*TransactionType", err)
+
+	_, _, err = RecoverEIP7702Transaction(ctx, rawTx, 1)
+	assert.Regexp(t, "FF22086.*expected=1 actual=1337", err)
+}
+
+func TestRecoverEIP7702Malformed(t *testing.T) {
+	authTuple := func(rlpList rlp.List) rlp.List {
+		return rlpList[9].(rlp.List)[0].(rlp.List)
+	}
+	set := func(i int, e func(rlp.List) rlp.Element) func(rlp.List) rlp.Element {
+		return func(rlpList rlp.List) rlp.Element {
+			rlpList[i] = e(rlpList)
+			return rlpList
+		}
+	}
+	value := func(e rlp.Element) func(rlp.List) rlp.Element {
+		return func(rlp.List) rlp.Element { return e }
+	}
+	prefixed := func(i int) func(rlp.List) rlp.Element {
+		return func(rlpList rlp.List) rlp.Element { return append(rlp.Data{0x01}, rlpList[i].(rlp.Data)...) }
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(rlpList rlp.List) rlp.Element
+		errMsg string
+	}{
+		{"not a list", value(rlp.Data{0x01, 0x02}), "FF22096.*not an RLP list"},
+		{"empty list", value(rlp.List{}), "FF22096.*EOF"},
+		{"12 items with no authorization list", func(rlpList rlp.List) rlp.Element {
+			return append(append(rlp.List{}, rlpList[0:9]...), rlpList[10:]...)
+		}, "FF22096.*EOF"},
+		{"no signature", func(rlpList rlp.List) rlp.Element { return rlpList[0:10] }, "FF22096.*EOF"},
+		{"to is missing", set(5, value(rlp.Data{})), "FF22096.*to"},
+		{"to is a list", set(5, value(rlp.List{})), "FF22096.*to"},
+		{"authorization list is data", set(9, func(rlpList rlp.List) rlp.Element { return rlp.Data(rlpList[9].Encode()) }), "FF22096.*authorizationList"},
+		{"authorization list is empty", set(9, value(rlp.List{})), "FF22096.*authorizationList"},
+		{"second authorization is bad", set(9, func(rlpList rlp.List) rlp.Element {
+			return rlp.List{authTuple(rlpList), rlp.List{}}
+		}), "FF22096.*FF22097.*found 0"},
+		{"signature y parity is a list", set(10, value(rlp.List{})), "FF22096.*signature"},
+		// Must not be truncated to the right chain ID
+		{"chain ID > int64", set(0, value(rlp.WrapInt(new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 64), big.NewInt(1337))))), "FF22086"},
+		{"signature y parity is 99", set(10, value(rlp.WrapInt(big.NewInt(99)))), "FF22096.*signature"},
+		// 27 and 28 are legacy V values, a typed transaction only allows 0 or 1
+		{"signature y parity is 27", set(10, value(rlp.WrapInt(big.NewInt(27)))), "FF22096.*signature"},
+		{"signature r is a list", set(11, value(rlp.List{})), "FF22096.*signature"},
+		{"signature r is 33 bytes", set(11, prefixed(11)), "FF22096.*signature"},
+		{"signature s is 33 bytes", set(12, prefixed(12)), "FF22096.*signature"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rawTx := append([]byte{TransactionType7702}, tc.mutate(decodeTest7702RLP(t)).Encode()...)
+
+			_, _, err := RecoverEIP7702Transaction(context.Background(), rawTx, 1337)
+			assert.Regexp(t, tc.errMsg, err)
+		})
+	}
 }
