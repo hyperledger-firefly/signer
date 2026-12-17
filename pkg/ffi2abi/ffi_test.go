@@ -1208,3 +1208,64 @@ func TestConvertABIToFFIAnonymousTupleMembers(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, "setPair((bytes32,address))", ABIMethodToSignature(abiMethod))
 }
+
+func TestConvertABIToFFIOverloads(t *testing.T) {
+	abiDef := &abi.ABI{
+		{Type: "constructor", Inputs: abi.ParameterArray{{Name: "initialValue", Type: "uint256"}}},
+		{Name: "set", Type: "function", Inputs: abi.ParameterArray{{Name: "newValue", Type: "uint256"}}},
+		{Name: "Updated", Type: "event", Inputs: abi.ParameterArray{{Name: "value", Type: "uint256"}}},
+		{Name: "set", Type: "function", Inputs: abi.ParameterArray{{Name: "newValue", Type: "string"}}},
+		{Name: "biggerThanTen", Type: "error", Inputs: abi.ParameterArray{{Name: "value", Type: "uint256"}}},
+		{Name: "Updated", Type: "event", Inputs: abi.ParameterArray{{Name: "value", Type: "uint256"}, {Name: "size", Type: "uint256"}}},
+		{Name: "set", Type: "function", Inputs: abi.ParameterArray{{Name: "newValue", Type: "uint256"}, {Name: "size", Type: "uint256"}}},
+		{Name: "biggerThanTen", Type: "error", Inputs: abi.ParameterArray{}},
+	}
+
+	ffi, err := ConvertABIToFFI(context.Background(), "default", "SimpleStorage", "v0.0.1", "", abiDef)
+	assert.NoError(t, err)
+
+	assert.Len(t, ffi.Methods, 3)
+	for i, expectedParams := range [][]string{{"newValue"}, {"newValue"}, {"newValue", "size"}} {
+		assert.Equal(t, "set", ffi.Methods[i].Name)
+		assert.Len(t, ffi.Methods[i].Params, len(expectedParams))
+		for j, p := range expectedParams {
+			assert.Equal(t, p, ffi.Methods[i].Params[j].Name)
+		}
+	}
+
+	assert.Len(t, ffi.Events, 2)
+	assert.Equal(t, "Updated", ffi.Events[0].Name)
+	assert.Len(t, ffi.Events[0].Params, 1)
+	assert.Equal(t, "Updated", ffi.Events[1].Name)
+	assert.Len(t, ffi.Events[1].Params, 2)
+
+	assert.Len(t, ffi.Errors, 2)
+	assert.Equal(t, "biggerThanTen", ffi.Errors[0].Name)
+	assert.Len(t, ffi.Errors[0].Params, 1)
+	assert.Equal(t, "biggerThanTen", ffi.Errors[1].Name)
+	assert.Empty(t, ffi.Errors[1].Params)
+
+	// Each overload converts back to the ABI entry with its own signature
+	ctx := context.Background()
+	sigs := []string{}
+	for _, m := range ffi.Methods {
+		e, err := ConvertFFIMethodToABI(ctx, m)
+		assert.NoError(t, err)
+		sigs = append(sigs, ABIMethodToSignature(e))
+	}
+	for _, ev := range ffi.Events {
+		e, err := ConvertFFIEventDefinitionToABI(ctx, &ev.FFIEventDefinition)
+		assert.NoError(t, err)
+		sigs = append(sigs, ABIMethodToSignature(e))
+	}
+	for _, er := range ffi.Errors {
+		e, err := ConvertFFIErrorDefinitionToABI(ctx, &er.FFIErrorDefinition)
+		assert.NoError(t, err)
+		sigs = append(sigs, ABIMethodToSignature(e))
+	}
+	assert.Equal(t, []string{
+		"set(uint256)", "set(string)", "set(uint256,uint256)",
+		"Updated(uint256)", "Updated(uint256,uint256)",
+		"biggerThanTen(uint256)", "biggerThanTen()",
+	}, sigs)
+}
