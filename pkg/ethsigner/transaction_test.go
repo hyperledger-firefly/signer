@@ -241,6 +241,7 @@ func TestSignEIP1559Error(t *testing.T) {
 
 func TestEthTXDocumented(t *testing.T) {
 	ffapi.CheckObjectDocumented(&Transaction{})
+	ffapi.CheckObjectDocumented(&BlobSidecar{})
 }
 
 func jsonCompare(t *testing.T, expected, actual interface{}) {
@@ -258,8 +259,8 @@ func TestRecoverRawTransactionEmpty(t *testing.T) {
 }
 
 func TestRecoverRawTransactionInvalidType(t *testing.T) {
-	_, _, err := RecoverRawTransaction(context.Background(), []byte{0x03}, 1001)
-	assert.Regexp(t, "FF22082.*0x03", err)
+	_, _, err := RecoverRawTransaction(context.Background(), []byte{0x05}, 1001)
+	assert.Regexp(t, "FF22082.*0x05", err)
 }
 
 func TestRecoverLegacyTransactionEmpty(t *testing.T) {
@@ -626,6 +627,224 @@ func TestRecoverEIP7702Malformed(t *testing.T) {
 			rawTx := append([]byte{TransactionType7702}, tc.mutate(decodeTest7702RLP(t)).Encode()...)
 
 			_, _, err := RecoverEIP7702Transaction(context.Background(), rawTx, 1337)
+			assert.Regexp(t, tc.errMsg, err)
+		})
+	}
+}
+
+// Vectors generated with go-ethereum v1.17.6 (types.BlobTx, types.SignNewTx, types.LatestSignerForChainID).
+// The key is test7702SponsorKey. The two hashes are kzg4844.CalcBlobHashV1 of testBlobCommitment0 and 1.
+const (
+	test4844BlobHash0 = "0x010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014"
+	test4844BlobHash1 = "0x01fca59873591e33092ba847dd67e12f2b96f8ad696e7f60583fc9d7c676706a"
+	test4844SigHash   = "0x072b9508c1675fefbb29ee58817c5a40cef54734882eb1611054d6d40e321fb0"
+	test4844RawTx     = "0x03f8bd82053907843b9aca008504a817c800830186a0945fbdb2315678afecb367f032d93f642f64180aa382303984deadbeefc084b2d05e00f842a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014a001fca59873591e33092ba847dd67e12f2b96f8ad696e7f60583fc9d7c676706a01a0df4e72b9b2dd5742e679b94130e3a964f295d801c0e8b1556cdd166600a7c280a0487da97696ed673cbf1689815608821e1789adfe5d7af8132b020d0c1f238617"
+	test4844TxHash    = "0xf96899dc78e3fe0b47c0e82f6fb3b920a8f78c4d8dc5474c32d144e9ec46fa18"
+)
+
+func newTest4844Transaction() *Transaction {
+	return &Transaction{
+		Nonce:                ethtypes.NewHexInteger64(7),
+		MaxPriorityFeePerGas: ethtypes.NewHexInteger64(1000000000),
+		MaxFeePerGas:         ethtypes.NewHexInteger64(20000000000),
+		GasLimit:             ethtypes.NewHexInteger64(100000),
+		To:                   ethtypes.MustNewAddress("0x5fbdb2315678afecb367f032d93f642f64180aa3"),
+		Value:                ethtypes.NewHexInteger64(12345),
+		Data:                 ethtypes.MustNewHexBytes0xPrefix("0xdeadbeef"),
+		MaxFeePerBlobGas:     ethtypes.NewHexInteger64(3000000000),
+		BlobVersionedHashes: []ethtypes.HexBytes0xPrefix{
+			ethtypes.MustNewHexBytes0xPrefix(test4844BlobHash0),
+			ethtypes.MustNewHexBytes0xPrefix(test4844BlobHash1),
+		},
+	}
+}
+
+func TestSignEIP4844Vector(t *testing.T) {
+	sender := newTest7702Sponsor(t)
+	txn := newTest4844Transaction()
+
+	sp, err := txn.SignaturePayloadEIP4844(context.Background(), 1337)
+	require.NoError(t, err)
+	assert.Equal(t, test4844SigHash, sp.Hash().String())
+
+	raw, err := txn.SignEIP4844(sender, 1337)
+	require.NoError(t, err)
+	assert.Equal(t, test4844RawTx, ethtypes.HexBytes0xPrefix(raw).String())
+	assert.Equal(t, test4844TxHash, keccak(raw))
+
+	// The signature can come from somewhere else
+	sig, err := sender.SignDirect(sp.Hash())
+	require.NoError(t, err)
+	raw, err = txn.FinalizeEIP4844WithSignature(sp, sig)
+	require.NoError(t, err)
+	assert.Equal(t, test4844RawTx, ethtypes.HexBytes0xPrefix(raw).String())
+
+	// Blob hashes pick type 3, even with no EIP-1559 fees set
+	txn.MaxPriorityFeePerGas = nil
+	txn.MaxFeePerGas = nil
+	raw, err = txn.Sign(sender, 1337)
+	require.NoError(t, err)
+	assert.Equal(t, TransactionTypeBlob, raw[0])
+
+	// No transaction type has both blobs and an authorization list
+	txn.AuthorizationList = []*Authorization{newTestSignedAuthorization()}
+	_, err = txn.Sign(sender, 1337)
+	assert.Regexp(t, "FF22105", err)
+}
+
+func TestBuild4844Errors(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		mutate func(txn *Transaction)
+		errMsg string
+	}{
+		{"nil blob hashes", func(txn *Transaction) { txn.BlobVersionedHashes = nil }, "FF22101"},
+		{"empty blob hashes", func(txn *Transaction) { txn.BlobVersionedHashes = []ethtypes.HexBytes0xPrefix{} }, "FF22101"},
+		{"nil to", func(txn *Transaction) { txn.To = nil }, "FF22102"},
+		{"31 byte hash", func(txn *Transaction) { txn.BlobVersionedHashes[0] = txn.BlobVersionedHashes[0][0:31] }, "FF22103.*index 0"},
+		{"33 byte hash", func(txn *Transaction) { txn.BlobVersionedHashes[0] = append(txn.BlobVersionedHashes[0], 0x00) }, "FF22103.*index 0"},
+		{"second hash with version 0x02", func(txn *Transaction) { txn.BlobVersionedHashes[1][0] = 0x02 }, "FF22103.*index 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			txn := newTest4844Transaction()
+			tc.mutate(txn)
+
+			_, err := txn.SignaturePayloadEIP4844(ctx, 1337)
+			assert.Regexp(t, tc.errMsg, err)
+
+			_, err = txn.SignEIP4844(newTest7702Sponsor(t), 1337)
+			assert.Regexp(t, tc.errMsg, err)
+		})
+	}
+}
+
+func TestSignEIP4844SignerErrors(t *testing.T) {
+	_, err := newTest4844Transaction().SignEIP4844(nil, 1337)
+	assert.Regexp(t, "FF22064", err)
+
+	msn := &secp256k1mocks.Signer{}
+	msn.On("Sign", mock.Anything).Return(nil, fmt.Errorf("pop"))
+	_, err = newTest4844Transaction().SignEIP4844(msn, 1337)
+	assert.Regexp(t, "pop", err)
+
+	txn := newTest4844Transaction()
+	sp, err := txn.SignaturePayloadEIP4844(context.Background(), 1337)
+	require.NoError(t, err)
+	_, err = txn.FinalizeEIP4844WithSignature(sp, &secp256k1.SignatureData{V: big.NewInt(99), R: big.NewInt(1), S: big.NewInt(1)})
+	assert.Regexp(t, "cannot recover Y-parity value from V = 99", err)
+}
+
+// decodeTest4844RLP returns the 14 RLP items of the signed type-3 vector, for tests to change
+func decodeTest4844RLP(t *testing.T) rlp.List {
+	decoded, _, err := rlp.Decode(ethtypes.MustNewHexBytes0xPrefix(test4844RawTx)[1:])
+	require.NoError(t, err)
+	require.Len(t, decoded, 14)
+	return decoded.(rlp.List)
+}
+
+// assertTest4844Recovered checks a recover result against the type-3 vector
+func assertTest4844Recovered(t *testing.T, signer *ethtypes.Address0xHex, tx *TransactionWithOriginalPayload) {
+	assert.Equal(t, test7702SponsorAddr, signer.String())
+	// The payload is the signed message, 0x03 then the RLP list with no signature
+	assert.Equal(t, test4844SigHash, keccak(tx.Payload))
+	jsonCompare(t, newTest4844Transaction(), tx.Transaction)
+}
+
+func TestRecoverEIP4844Vector(t *testing.T) {
+	rawTx := ethtypes.MustNewHexBytes0xPrefix(test4844RawTx)
+	for name, recover := range map[string]func(context.Context, ethtypes.HexBytes0xPrefix, int64) (*ethtypes.Address0xHex, *TransactionWithOriginalPayload, error){
+		"RecoverEIP4844Transaction": RecoverEIP4844Transaction,
+		"RecoverRawTransaction":     RecoverRawTransaction,
+	} {
+		t.Run(name, func(t *testing.T) {
+			signer, tx, err := recover(context.Background(), rawTx, 1337)
+			require.NoError(t, err)
+			assertTest4844Recovered(t, signer, tx)
+		})
+	}
+
+	// A changed field recovers a different sender
+	rlpList := decodeTest4844RLP(t)
+	rlpList[9] = rlp.WrapInt(big.NewInt(3000000001))
+	signer, _, err := RecoverEIP4844Transaction(context.Background(), append([]byte{TransactionType4844}, rlpList.Encode()...), 1337)
+	require.NoError(t, err)
+	assert.NotEqual(t, test7702SponsorAddr, signer.String())
+}
+
+func TestRecoverEIP4844BadPrefixOrChain(t *testing.T) {
+	ctx := context.Background()
+	rawTx := ethtypes.MustNewHexBytes0xPrefix(test4844RawTx)
+
+	// Every prefix of the vector is an error, and none of them panic
+	for i := 0; i < len(rawTx); i++ {
+		_, _, err := RecoverEIP4844Transaction(ctx, rawTx[0:i], 1337)
+		assert.Regexp(t, "FF22100", err, "length %d", i)
+	}
+
+	// A type 4 prefix is not accepted here
+	_, _, err := RecoverEIP4844Transaction(ctx, []byte{TransactionType7702}, 1337)
+	assert.Regexp(t, "FF22100.*TransactionType", err)
+
+	_, _, err = RecoverEIP4844Transaction(ctx, rawTx, 1)
+	assert.Regexp(t, "FF22086.*expected=1 actual=1337", err)
+}
+
+func TestRecoverEIP4844Malformed(t *testing.T) {
+	set := func(i int, e rlp.Element) func(rlp.List) rlp.Element {
+		return func(rlpList rlp.List) rlp.Element {
+			rlpList[i] = e
+			return rlpList
+		}
+	}
+	setHashes := func(mutate func(hashes rlp.List) rlp.Element) func(rlp.List) rlp.Element {
+		return func(rlpList rlp.List) rlp.Element {
+			rlpList[10] = mutate(rlpList[10].(rlp.List))
+			return rlpList
+		}
+	}
+	prefixed := func(i int) func(rlp.List) rlp.Element {
+		return func(rlpList rlp.List) rlp.Element {
+			rlpList[i] = append(rlp.Data{0x01}, rlpList[i].(rlp.Data)...)
+			return rlpList
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(rlpList rlp.List) rlp.Element
+		errMsg string
+	}{
+		{"not a list", func(rlp.List) rlp.Element { return rlp.Data{0x01, 0x02} }, "FF22100.*not an RLP list"},
+		{"empty list", func(rlp.List) rlp.Element { return rlp.List{} }, "FF22100.*EOF"},
+		{"13 items with no blob hashes", func(rlpList rlp.List) rlp.Element {
+			return append(append(rlp.List{}, rlpList[0:10]...), rlpList[11:]...)
+		}, "FF22100.*EOF"},
+		{"no signature", func(rlpList rlp.List) rlp.Element { return rlpList[0:11] }, "FF22100.*EOF"},
+		// Must not be truncated to the right chain ID
+		{"chain ID > int64", set(0, rlp.WrapInt(new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 64), big.NewInt(1337)))), "FF22086"},
+		{"to is missing", set(5, rlp.Data{}), "FF22100.*to"},
+		{"to is a list", set(5, rlp.List{}), "FF22100.*to"},
+		{"blob hashes is data", setHashes(func(hashes rlp.List) rlp.Element { return rlp.Data(hashes.Encode()) }), "FF22100.*blobVersionedHashes"},
+		{"blob hashes is empty", setHashes(func(rlp.List) rlp.Element { return rlp.List{} }), "FF22100.*blobVersionedHashes"},
+		{"blob hash is a list", setHashes(func(hashes rlp.List) rlp.Element { return rlp.List{rlp.List{hashes[0]}} }), "FF22100.*FF22103.*index 0"},
+		{"second blob hash is 31 bytes", setHashes(func(hashes rlp.List) rlp.Element {
+			return rlp.List{hashes[0], hashes[1].(rlp.Data)[0:31]}
+		}), "FF22100.*FF22103.*index 1"},
+		{"blob hash with version 0x00", setHashes(func(hashes rlp.List) rlp.Element {
+			return rlp.List{append(rlp.Data{0x00}, hashes[0].(rlp.Data)[1:]...)}
+		}), "FF22100.*FF22103.*index 0"},
+		{"signature y parity is a list", set(11, rlp.List{}), "FF22100.*signature"},
+		{"signature y parity is 2", set(11, rlp.WrapInt(big.NewInt(2))), "FF22100.*signature"},
+		// 27 and 28 are legacy V values, a typed transaction only allows 0 or 1
+		{"signature y parity is 28", set(11, rlp.WrapInt(big.NewInt(28))), "FF22100.*signature"},
+		{"signature r is a list", set(12, rlp.List{}), "FF22100.*signature"},
+		{"signature r is 33 bytes", prefixed(12), "FF22100.*signature"},
+		{"signature s is 33 bytes", prefixed(13), "FF22100.*signature"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rawTx := append([]byte{TransactionType4844}, tc.mutate(decodeTest4844RLP(t)).Encode()...)
+
+			_, _, err := RecoverEIP4844Transaction(context.Background(), rawTx, 1337)
 			assert.Regexp(t, tc.errMsg, err)
 		})
 	}

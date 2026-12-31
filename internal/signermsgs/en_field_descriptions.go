@@ -42,6 +42,8 @@ var (
 	EthTransactionValue                = ffm("EthTransaction.value", "An optional amount of native token to transfer along with the transaction (in wei)")
 	EthTransactionData                 = ffm("EthTransaction.data", "The encoded and signed transaction payload")
 	EthTransactionAuthorizationList    = ffm("EthTransaction.authorizationList", "Part of the EIP-7702 extension. The list of signed authorizations that set the code of each signing account to delegate to a contract address")
+	EthTransactionMaxFeePerBlobGas     = ffm("EthTransaction.maxFeePerBlobGas", "Part of the EIP-4844 extension. The maximum amount you are willing to pay per unit of blob gas (in wei of the native chain token)")
+	EthTransactionBlobVersionedHashes  = ffm("EthTransaction.blobVersionedHashes", "Part of the EIP-4844 extension. The versioned hashes of the KZG commitments of the blobs carried by this transaction, in blob order")
 
 	EthAuthorizationChainID = ffm("EthAuthorization.chainId", "The chain the authorization is valid on, or zero if it is valid on any chain")
 	EthAuthorizationAddress = ffm("EthAuthorization.address", "The address of the contract the signing account delegates its code to. The zero address removes the delegation")
@@ -49,6 +51,10 @@ var (
 	EthAuthorizationYParity = ffm("EthAuthorization.yParity", "The Y-parity of the ECDSA signature of the authorization as a hex encoded integer (0 or 1)")
 	EthAuthorizationR       = ffm("EthAuthorization.r", "The R value of the ECDSA signature of the authorization as a hex encoded integer")
 	EthAuthorizationS       = ffm("EthAuthorization.s", "The S value of the ECDSA signature of the authorization as a hex encoded integer")
+
+	EthBlobSidecarBlobs       = ffm("EthBlobSidecar.blobs", "The blobs of an EIP-4844 transaction, each 131072 bytes")
+	EthBlobSidecarCommitments = ffm("EthBlobSidecar.commitments", "The 48 byte KZG commitment of each blob, in blob order")
+	EthBlobSidecarProofs      = ffm("EthBlobSidecar.proofs", "The 48 byte KZG proofs of the blobs. Either one blob proof per blob (EIP-4844), or 128 cell proofs per blob in blob order (EIP-7594)")
 
 	EIP712ResultHash         = ffm("EIP712Result.hash", "The EIP-712 hash generated according to the Typed Data V4 algorithm")
 	EIP712ResultSignatureRSV = ffm("EIP712Result.signatureRSV", "Hex encoded array of 65 bytes containing the R, S & V of the ECDSA signature. This is the standard signature encoding used in Ethereum recover utilities (note that some other utilities might expect a different encoding/packing of the data)")
