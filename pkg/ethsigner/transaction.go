@@ -50,21 +50,25 @@ const (
 	TransactionTypeLegacy  byte = 0x00
 	TransactionType2930    byte = 0x01 // unused
 	TransactionType1559    byte = 0x02
+	TransactionType4844    byte = 0x03
+	TransactionTypeBlob         = TransactionType4844
 	TransactionType7702    byte = 0x04
 	TransactionTypeSetCode      = TransactionType7702
 )
 
 type Transaction struct {
-	From                 json.RawMessage           `ffstruct:"EthTransaction" json:"from,omitempty"` // only here as a possible input to signing key selection (eth_sendTransaction)
-	Nonce                *ethtypes.HexInteger      `ffstruct:"EthTransaction" json:"nonce,omitempty"`
-	GasPrice             *ethtypes.HexInteger      `ffstruct:"EthTransaction" json:"gasPrice,omitempty"`
-	MaxPriorityFeePerGas *ethtypes.HexInteger      `ffstruct:"EthTransaction" json:"maxPriorityFeePerGas,omitempty"`
-	MaxFeePerGas         *ethtypes.HexInteger      `ffstruct:"EthTransaction" json:"maxFeePerGas,omitempty"`
-	GasLimit             *ethtypes.HexInteger      `ffstruct:"EthTransaction" json:"gas,omitempty"` // note this is required for some methods (eth_estimateGas)
-	To                   *ethtypes.Address0xHex    `ffstruct:"EthTransaction" json:"to,omitempty"`
-	Value                *ethtypes.HexInteger      `ffstruct:"EthTransaction" json:"value,omitempty"`
-	Data                 ethtypes.HexBytes0xPrefix `ffstruct:"EthTransaction" json:"data"`
-	AuthorizationList    []*Authorization          `ffstruct:"EthTransaction" json:"authorizationList,omitempty"`
+	From                 json.RawMessage             `ffstruct:"EthTransaction" json:"from,omitempty"` // only here as a possible input to signing key selection (eth_sendTransaction)
+	Nonce                *ethtypes.HexInteger        `ffstruct:"EthTransaction" json:"nonce,omitempty"`
+	GasPrice             *ethtypes.HexInteger        `ffstruct:"EthTransaction" json:"gasPrice,omitempty"`
+	MaxPriorityFeePerGas *ethtypes.HexInteger        `ffstruct:"EthTransaction" json:"maxPriorityFeePerGas,omitempty"`
+	MaxFeePerGas         *ethtypes.HexInteger        `ffstruct:"EthTransaction" json:"maxFeePerGas,omitempty"`
+	GasLimit             *ethtypes.HexInteger        `ffstruct:"EthTransaction" json:"gas,omitempty"` // note this is required for some methods (eth_estimateGas)
+	To                   *ethtypes.Address0xHex      `ffstruct:"EthTransaction" json:"to,omitempty"`
+	Value                *ethtypes.HexInteger        `ffstruct:"EthTransaction" json:"value,omitempty"`
+	Data                 ethtypes.HexBytes0xPrefix   `ffstruct:"EthTransaction" json:"data"`
+	AuthorizationList    []*Authorization            `ffstruct:"EthTransaction" json:"authorizationList,omitempty"`
+	MaxFeePerBlobGas     *ethtypes.HexInteger        `ffstruct:"EthTransaction" json:"maxFeePerBlobGas,omitempty"`
+	BlobVersionedHashes  []ethtypes.HexBytes0xPrefix `ffstruct:"EthTransaction" json:"blobVersionedHashes,omitempty"`
 }
 
 type TransactionWithOriginalPayload struct {
@@ -141,7 +145,39 @@ func (t *Transaction) Build7702(ctx context.Context, chainID int64) (rlp.List, e
 	return rlpList, nil
 }
 
+// Build4844 returns the unsigned fields of an EIP-4844 (type 3) transaction.
+// It needs a to address and at least one blob versioned hash.
+func (t *Transaction) Build4844(ctx context.Context, chainID int64) (rlp.List, error) {
+	if len(t.BlobVersionedHashes) == 0 {
+		return nil, i18n.NewError(ctx, signermsgs.MsgEmptyEIP4844BlobHashes)
+	}
+	if t.To == nil {
+		return nil, i18n.NewError(ctx, signermsgs.MsgMissingToEIP4844)
+	}
+	blobVersionHashes := make(rlp.List, len(t.BlobVersionedHashes))
+	for i, hash := range t.BlobVersionedHashes {
+		if !isBlobVersionedHash(hash) {
+			return nil, i18n.NewError(ctx, signermsgs.MsgInvalidBlobVersionedHash, i)
+		}
+		blobVersionHashes[i] = rlp.Data(hash)
+	}
+	rlpList := make(rlp.List, 0, 11)
+	rlpList = append(rlpList, rlp.WrapInt(big.NewInt(chainID)))
+	rlpList = append(rlpList, rlp.WrapInt(t.Nonce.BigInt()))
+	rlpList = append(rlpList, rlp.WrapInt(t.MaxPriorityFeePerGas.BigInt()))
+	rlpList = append(rlpList, rlp.WrapInt(t.MaxFeePerGas.BigInt()))
+	rlpList = append(rlpList, rlp.WrapInt(t.GasLimit.BigInt()))
+	rlpList = append(rlpList, rlp.WrapAddress(t.To))
+	rlpList = append(rlpList, rlp.WrapInt(t.Value.BigInt()))
+	rlpList = append(rlpList, rlp.Data(t.Data))
+	rlpList = append(rlpList, rlp.List{}) // access list not currently supported
+	rlpList = append(rlpList, rlp.WrapInt(t.MaxFeePerBlobGas.BigInt()))
+	rlpList = append(rlpList, blobVersionHashes)
+	return rlpList, nil
+}
+
 // Automatically pick signer, based on input fields.
+// - If there are blob versioned hashes, use EIP-4844
 // - If there is an authorization list, use EIP-7702
 // - If either of the new EIP-1559 fields are set, use EIP-1559
 // - By default use EIP-155 signing
@@ -149,6 +185,13 @@ func (t *Transaction) Build7702(ctx context.Context, chainID int64) (rlp.List, e
 func (t *Transaction) Sign(signer secp256k1.Signer, chainID int64) ([]byte, error) {
 	if signer == nil {
 		return nil, i18n.NewError(context.Background(), signermsgs.MsgInvalidSigner)
+	}
+	if len(t.BlobVersionedHashes) > 0 {
+		if len(t.AuthorizationList) > 0 {
+			// blob transaction is not supported by EIP-7702
+			return nil, i18n.NewError(context.Background(), signermsgs.MsgAuthorizationListWithBlobs)
+		}
+		return t.SignEIP4844(signer, chainID)
 	}
 	if len(t.AuthorizationList) > 0 {
 		return t.SignEIP7702(signer, chainID)
@@ -161,7 +204,8 @@ func (t *Transaction) Sign(signer secp256k1.Signer, chainID int64) ([]byte, erro
 
 // Returns the bytes that would be used to sign the transaction, without actually
 // perform the signing. Can be used with Recover to verify a signing result.
-// It does not handle EIP-7702 transactions, use SignaturePayloadEIP7702 for those.
+// It does not handle EIP-7702 or EIP-4844 transactions, use SignaturePayloadEIP7702
+// or SignaturePayloadEIP4844 for those.
 func (t *Transaction) SignaturePayload(chainID int64) (sp *TransactionSignaturePayload) {
 	if t.MaxPriorityFeePerGas.BigInt().Sign() > 0 || t.MaxFeePerGas.BigInt().Sign() > 0 {
 		return t.SignaturePayloadEIP1559(chainID)
@@ -326,6 +370,52 @@ func (t *Transaction) FinalizeEIP7702WithSignature(signaturePayload *Transaction
 	// 0x04 || rlp([chain_id, nonce, max_priority_fee_per_gas, max_fee_per_gas, gas_limit, destination, value, data, access_list, authorization_list, signature_y_parity, signature_r, signature_s])
 	rlpList := t.addSignature(signaturePayload.rlpList, sig)
 	return append([]byte{TransactionType7702}, rlpList.Encode()...), nil
+}
+
+// SignaturePayloadEIP4844 returns the rlpList of fields that are signed, along with the full
+// bytes for the signature / TX Hash
+func (t *Transaction) SignaturePayloadEIP4844(ctx context.Context, chainID int64) (*TransactionSignaturePayload, error) {
+	rlpList, err := t.Build4844(ctx, chainID)
+	if err != nil {
+		return nil, err
+	}
+
+	// keccak256(0x03 || rlp([chain_id, nonce, max_priority_fee_per_gas, max_fee_per_gas, gas_limit, to, value, data, access_list, max_fee_per_blob_gas, blob_versioned_hashes]))
+	return &TransactionSignaturePayload{
+		rlpList: rlpList,
+		data:    append([]byte{TransactionType4844}, rlpList.Encode()...),
+	}, nil
+}
+
+// SignEIP4844 uses EIP-4844 transaction structure (with EIP-2718 transaction type byte), with EIP-2930 V value (0 / 1 - direct parity-Y).
+// The result has no blobs. To generate the network form for eth_sendRawTransaction, see EncodeEIP4844NetworkTransaction and SignEIP4844WithSidecar.
+func (t *Transaction) SignEIP4844(signer secp256k1.Signer, chainID int64) ([]byte, error) {
+	if signer == nil {
+		return nil, i18n.NewError(context.Background(), signermsgs.MsgInvalidSigner)
+	}
+
+	signaturePayload, err := t.SignaturePayloadEIP4844(context.Background(), chainID)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := signer.Sign(signaturePayload.data)
+	if err != nil {
+		return nil, err
+	}
+	return t.FinalizeEIP4844WithSignature(signaturePayload, sig)
+}
+
+// FinalizeEIP4844WithSignature returns the signed raw transaction
+func (t *Transaction) FinalizeEIP4844WithSignature(signaturePayload *TransactionSignaturePayload, sig *secp256k1.SignatureData) ([]byte, error) {
+	// Use the direct 0/1 Y-parity value
+	err := sig.UpdateEIP2930()
+	if err != nil {
+		return nil, err
+	}
+
+	// 0x03 || rlp([chain_id, nonce, max_priority_fee_per_gas, max_fee_per_gas, gas_limit, to, value, data, access_list, max_fee_per_blob_gas, blob_versioned_hashes, signature_y_parity, signature_r, signature_s])
+	rlpList := t.addSignature(signaturePayload.rlpList, sig)
+	return append([]byte{TransactionType4844}, rlpList.Encode()...), nil
 }
 
 func RecoverLegacyRawTransaction(ctx context.Context, rawTx ethtypes.HexBytes0xPrefix, chainID int64) (*ethtypes.Address0xHex, *TransactionWithOriginalPayload, error) {
@@ -564,6 +654,124 @@ func RecoverEIP7702Transaction(ctx context.Context, rawTx ethtypes.HexBytes0xPre
 	)
 }
 
+// decodeEIP4844SignaturePayload decodes a signed raw EIP-4844 (type 3) transaction.
+// It returns all 14 RLP items, the 11 signed ones followed by y parity, r and s.
+// The input can also be the network form, where the transaction is wrapped with its blobs.
+// In that case the blob sidecar is checked against the transaction and returned as well.
+func decodeEIP4844SignaturePayload(ctx context.Context, rawTx ethtypes.HexBytes0xPrefix, chainID int64) (rlp.List, *Transaction, *BlobSidecar, error) {
+	if len(rawTx) == 0 || rawTx[0] != TransactionType4844 {
+		return nil, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidEIP4844Transaction, "TransactionType")
+	}
+
+	rawTx = rawTx[1:]
+	decoded, _, err := rlp.Decode(rawTx)
+	if err != nil {
+		log.L(ctx).Errorf("Invalid EIP-4844 transaction data: %s", err)
+		return nil, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidEIP4844Transaction, err)
+	}
+	rlpList, ok := decoded.(rlp.List)
+	if !ok {
+		log.L(ctx).Errorf("Invalid EIP-4844 transaction data: not an RLP list")
+		return nil, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidEIP4844Transaction, "not an RLP list")
+	}
+
+	// The first item of the signed transaction is the chain ID, which is data.
+	// The first item of the network form is the transaction, which is a list.
+	var sidecar *BlobSidecar
+	if len(rlpList) > 0 && rlpList[0].IsList() {
+		if rlpList, sidecar, err = blobSidecarFromRLP(ctx, rlpList); err != nil {
+			log.L(ctx).Errorf("Invalid EIP-4844 transaction data: %s", err)
+			return nil, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidEIP4844Transaction, err)
+		}
+	}
+
+	if len(rlpList) < 14 {
+		log.L(ctx).Errorf("Invalid EIP-4844 transaction data (%d RLP elements)", len(rlpList))
+		return nil, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidEIP4844Transaction, "EOF")
+	}
+	if err := checkChainID(ctx, rlpList[0], chainID); err != nil {
+		return nil, nil, nil, err
+	}
+	// A type 3 transaction cannot create a contract
+	to := rlpList[5].ToData().Address()
+	if to == nil {
+		log.L(ctx).Errorf("Invalid EIP-4844 transaction data: to is missing")
+		return nil, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidEIP4844Transaction, "to is missing")
+	}
+	hashRLPList, ok := rlpList[10].(rlp.List)
+	if !ok || len(hashRLPList) == 0 {
+		log.L(ctx).Errorf("Invalid EIP-4844 transaction data: blobVersionedHashes is empty or not an RLP list")
+		return nil, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidEIP4844Transaction, "blobVersionedHashes is empty or not an RLP list")
+	}
+	hashes := make([]ethtypes.HexBytes0xPrefix, len(hashRLPList))
+	for i, hashRLP := range hashRLPList {
+		hash, ok := hashRLP.(rlp.Data)
+		if !ok || !isBlobVersionedHash(hash) {
+			err := i18n.NewError(ctx, signermsgs.MsgInvalidBlobVersionedHash, i)
+			log.L(ctx).Errorf("Invalid EIP-4844 transaction data: %s", err)
+			return nil, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidEIP4844Transaction, err)
+		}
+		hashes[i] = ethtypes.HexBytes0xPrefix(hash)
+	}
+	if sidecar != nil {
+		if _, err := sidecar.validate(ctx, hashes); err != nil {
+			log.L(ctx).Errorf("Invalid EIP-4844 transaction data: %s", err)
+			return nil, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidEIP4844Transaction, err)
+		}
+	}
+	return rlpList, &Transaction{
+		Nonce:                (*ethtypes.HexInteger)(rlpList[1].ToData().Int()),
+		MaxPriorityFeePerGas: (*ethtypes.HexInteger)(rlpList[2].ToData().Int()),
+		MaxFeePerGas:         (*ethtypes.HexInteger)(rlpList[3].ToData().Int()),
+		GasLimit:             (*ethtypes.HexInteger)(rlpList[4].ToData().Int()),
+		To:                   to,
+		Value:                (*ethtypes.HexInteger)(rlpList[6].ToData().Int()),
+		Data:                 ethtypes.HexBytes0xPrefix(rlpList[7].ToData()),
+		// No access list support
+		MaxFeePerBlobGas:    (*ethtypes.HexInteger)(rlpList[9].ToData().Int()),
+		BlobVersionedHashes: hashes,
+	}, sidecar, nil
+}
+
+// eip4844Signature returns the y parity, r and s of a decoded type 3 transaction.
+func eip4844Signature(ctx context.Context, rlpList rlp.List) (int64, rlp.Data, rlp.Data, error) {
+	// An r or s longer than 32 bytes cannot be a signature, and must not reach the recovery
+	// y parity must be exactly 0 or 1, the legacy 27/28 and EIP-155 V values are not allowed
+	yParity, okY := yParityFromRLP(rlpList[11])
+	r, okR := rlpList[12].(rlp.Data)
+	s, okS := rlpList[13].(rlp.Data)
+	if !okY || !okR || !okS || len(r) > 32 || len(s) > 32 {
+		log.L(ctx).Errorf("Invalid EIP-4844 transaction data: signature is invalid")
+		return 0, nil, nil, i18n.NewError(ctx, signermsgs.MsgInvalidEIP4844Transaction, "signature is invalid")
+	}
+	return yParity, r, s, nil
+}
+
+// RecoverEIP4844Transaction decodes a signed raw EIP-4844 (type 3) transaction, and
+// returns the sender that signed it along with the transaction and the signed payload.
+// It accepts both a signed transaction, and a network form including sidecar.
+// The sidecar is checked against the transaction for network form
+func RecoverEIP4844Transaction(ctx context.Context, rawTx ethtypes.HexBytes0xPrefix, chainID int64) (*ethtypes.Address0xHex, *TransactionWithOriginalPayload, error) {
+
+	rlpList, tx, _, err := decodeEIP4844SignaturePayload(ctx, rawTx, chainID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	yParity, r, s, err := eip4844Signature(ctx, rlpList)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return recoverCommon(tx,
+		append([]byte{TransactionType4844}, (rlpList[0:11]).Encode()...),
+		chainID,
+		yParity,
+		r,
+		s,
+	)
+}
+
 func RecoverRawTransaction(ctx context.Context, rawTx ethtypes.HexBytes0xPrefix, chainID int64) (*ethtypes.Address0xHex, *TransactionWithOriginalPayload, error) {
 
 	// The first byte of the payload (per EIP-2718) is either `>= 0xc0` for legacy transactions,
@@ -577,6 +785,8 @@ func RecoverRawTransaction(ctx context.Context, rawTx ethtypes.HexBytes0xPrefix,
 		return RecoverLegacyRawTransaction(ctx, rawTx, chainID)
 	case txTypeByte == TransactionType1559:
 		return RecoverEIP1559Transaction(ctx, rawTx, chainID)
+	case txTypeByte == TransactionType4844:
+		return RecoverEIP4844Transaction(ctx, rawTx, chainID)
 	case txTypeByte == TransactionType7702:
 		return RecoverEIP7702Transaction(ctx, rawTx, chainID)
 	default:

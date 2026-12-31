@@ -144,6 +144,25 @@ func TestSignMissingFrom(t *testing.T) {
 
 }
 
+func TestSignBlobTransaction(t *testing.T) {
+
+	_, s, done := newTestServer(t)
+	defer done()
+
+	_, err := s.processRPC(s.ctx, &rpcbackend.RPCRequest{
+		ID:     fftypes.JSONAnyPtr("1"),
+		Method: "eth_sendTransaction",
+		Params: []*fftypes.JSONAny{
+			fftypes.JSONAnyPtr(`{
+				"from": "0xfb075bb99f2aa4c49955bf703509a227d7a12248",
+				"blobVersionedHashes": ["0x010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014"]
+			}`),
+		},
+	})
+	assert.Regexp(t, "FF22106", err)
+
+}
+
 func TestSignGetNonceBadAddress(t *testing.T) {
 
 	_, s, done := newTestServer(t)

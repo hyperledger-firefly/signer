@@ -77,6 +77,11 @@ func (s *rpcServer) processEthSendTransaction(ctx context.Context, rpcReq *rpcba
 		return rpcbackend.RPCErrorResponse(err, rpcReq.ID, rpcbackend.RPCCodeInvalidRequest), err
 	}
 
+	if len(txn.BlobVersionedHashes) > 0 {
+		err := i18n.NewError(ctx, signermsgs.MsgBlobTransactionNotSendable)
+		return rpcbackend.RPCErrorResponse(err, rpcReq.ID, rpcbackend.RPCCodeInvalidRequest), err
+	}
+
 	// We have trivial nonce management built-in for sequential signing API calls, by making a JSON/RPC request
 	// to the up-stream node. This should not be relied upon for production use cases.
 	// See FireFly Transaction Manager, or FireFly EthConnect, for more advanced nonce management capabilities.
